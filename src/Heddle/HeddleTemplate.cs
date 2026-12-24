@@ -15,52 +15,132 @@ using Heddle.Strings.Core;
 namespace Heddle
 {
     /// <summary>
-    /// Use this class to operate with engine, parse source template, make replace with data and generate result string.
+    /// Parse, compile, and render a Heddle template against a data model.
     /// </summary>
     public sealed class HeddleTemplate : IHeddleTemplate
     {
-        private CompileScope _context;
+        // Publish the strategy, model check and output policy together. The render lease
+        // protects a captured document until the final reader leaves.
+        internal sealed class RenderState
+        {
+            internal readonly RuntimeDocument Document;
+            internal readonly IProcessStrategy Strategy;
+            internal readonly Type ModelType;
+            internal readonly string Source;
+            internal readonly OutputProfile InitialProfile;
+            internal readonly System.Text.Encodings.Web.TextEncoder Encoder;
+            internal readonly RenderBudget Budget;
+            private readonly TemplateOptions _options;
+            private readonly string _controller;
+            private readonly ExType _rootType, _scopeType;
+            private readonly OutputProfile _effectiveProfile;
+            private readonly Func<string, string> _importReader, _importIdentifier;
+            private CompileContext _context;
+
+            internal RenderState(RuntimeDocument document, CompileContext context, string source, OutputProfile initialProfile)
+            {
+                Document = document;
+                Strategy = document.Strategy;
+                ModelType = context.ScopeType.Type;
+                Source = source;
+                InitialProfile = initialProfile;
+                _options = context.Options.Snapshot();
+                _controller = context.ControllerName;
+                _rootType = context.RootScopeType;
+                _scopeType = context.ScopeType;
+                _effectiveProfile = context.OutputProfile;
+                _importReader = context.ImportReader;
+                _importIdentifier = context.ImportIdentifier;
+                Encoder = _options.Encoder;
+                Budget = _options.RenderBudget;
+                _context = context;
+            }
+
+            internal RenderState(IProcessStrategy strategy, Type modelType, TemplateOptions options,
+                System.Text.Encodings.Web.TextEncoder encoder, RenderBudget budget, OutputProfile? profile)
+            {
+                Strategy = strategy;
+                ModelType = modelType;
+                InitialProfile = profile ?? options?.OutputProfile ?? OutputProfile.Html;
+                _options = options;
+                Encoder = encoder;
+                Budget = budget?.Snapshot();
+            }
+
+            internal CompileContext Rebind(ExType type) => new CompileContext(_options.Snapshot(), type)
+            {
+                OutputProfile = InitialProfile,
+                ControllerName = _controller,
+                ImportReader = _importReader,
+                ImportIdentifier = _importIdentifier
+            };
+
+            // A resolver shares the template. A caller may use its context as the
+            // parent of a separate partial without sharing that caller's changes.
+            internal CompileContext CachedContext()
+            {
+                var copy = Rebind(_rootType);
+                copy.ScopeType = _scopeType;
+                copy.OutputProfile = _effectiveProfile;
+                copy.Compiled = true;
+                copy.SlotParameterType = _context.SlotParameterType;
+                copy.CompileWarnings.AddRange(_context.CompileWarnings);
+                return copy;
+            }
+
+            // A precompiled lookup normally renders without ever asking for compile metadata.
+            internal CompileContext Context
+            {
+                get
+                {
+                    var current = Volatile.Read(ref _context);
+                    if (current != null)
+                        return current;
+                    var context = new CompileContext(_options ?? new TemplateOptions
+                    {
+                        Encoder = Encoder, RenderBudget = Budget
+                    }, ModelType == null ? ExType.Dynamic : new ExType(ModelType))
+                    {
+                        Compiled = true, OutputProfile = InitialProfile
+                    };
+                    return Interlocked.CompareExchange(ref _context, context, null) ?? context;
+                }
+            }
+        }
+
+        private volatile RenderState _state;
+        internal TemplateResolver CacheOwner { get; set; }
+        internal RuntimeDocument CurrentDocument => _state?.Document;
         public HeddleCompileResult CompileResult { get; private set; }
-        private FileReader _reader;
-        private FileSystemWatcher _watcher;
-        private volatile RuntimeDocument _runtimeDocument;
-        private volatile IProcessStrategy _processStrategy;
-        private string _document;
-        // Phase 4 D1 disposal state: plain ints accessed only through Interlocked/Volatile (a `volatile` field
-        // passed by ref to Interlocked raises CS0420, and the atomics already provide the fences). Never mix a
-        // plain ++/--/read with these fields.
-        // 0 = live, 1 = disposal requested (fences new renders out; set once via Interlocked.Exchange).
+        // One callback identity owns both the file and its original, pre-@model binding.
+        private sealed class FileWatch : FileSystemWatcher
+        {
+            internal readonly FileReader Reader;
+            internal readonly CompileContext Binding;
+
+            internal FileWatch(FileReader reader, CompileContext binding)
+                : base(System.IO.Path.GetDirectoryName(reader.GetFileName()), System.IO.Path.GetFileName(reader.GetFileName()))
+            {
+                Reader = reader;
+                Binding = binding;
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite;
+            }
+        }
+
+        private FileWatch _watcher;
+        private bool _initializing;
+        // Disposal state: never mix plain ++/--/read with these — use only Interlocked/Volatile.
+        // 0 = live, 1 = disposal requested.
         private int _disposeAfterComplete;
-        // Active render count; mutated only via Interlocked.Increment/Decrement, read via Volatile.Read.
         private int _runners;
-        // One-shot CAS guard: the actual resource teardown runs exactly once across the explicit-Dispose,
-        // deferred-last-exit, and finalizer paths.
+        // Teardown runs exactly once across Dispose, deferred-last-exit, and finalizer paths.
         private int _teardownDone;
-        // Phase 1 D5: serializes every publisher (watcher callback / Recompile / first compile) through the store
-        // block's capture-superseded → field-writes → enqueue → drain sequence, and guards every drain site.
-        // Renders NEVER take this lock — they read the volatile snapshot only (off the render hot path).
+        // Serializes publishers (watcher callbacks, Recompile, first compile) so fields publish coherently.
+        // Renders never take this lock — they read the volatile snapshot only (off the render hot path).
         private readonly object _publishGate = new object();
-        // Phase 1 D5: superseded runtime documents awaiting release. null for every template that never reloads
-        // (zero cost); created and enqueued only under _publishGate; the volatile null-check lets ExitRender
-        // skip the lock entirely on the common non-reloading path.
+        // Superseded documents awaiting release; null for non-reloading templates (zero cost).
+        // Volatile null-check lets ExitRender skip the lock on the common path.
         private volatile ConcurrentQueue<RuntimeDocument> _supersededDocs;
-        // Phase 1 D1/D3: recompile inputs captured at the first file compile so a watcher reload reconstructs a
-        // from-scratch-equivalent fresh context. _watchModelType is captured PRE-compile (the original ctor
-        // RootScopeType) because a root @model reassigns RootScopeType in place during the compile; OutputProfile
-        // is deliberately NOT captured — re-derived from _watchOptions + the freshly-parsed @profile each reload.
-        private string _watchFileName;
-        private TemplateOptions _watchOptions;
-        private ExType _watchModelType;
-        private string _watchControllerName;
-        // B2: the effective output encoder (TemplateOptions.Encoder). Resolved once at compile (dynamic tier) or from
-        // the precompiled-adapter ctor, then stamped on each render's sink. null = the legacy WebUtility path.
-        private System.Text.Encodings.Web.TextEncoder _encoder;
-        // C1: the effective render budget (TemplateOptions.RenderBudget). Resolved once at compile (dynamic tier) or
-        // carried on the precompiled-adapter ctor. null = unlimited: the budget wrapper is never created (zero cost).
-        private RenderBudget _renderBudget;
-        // P4-Q2: the effective TemplateOptions.ValidateModelType (opt-in Release model-type guard). Resolved once
-        // at compile on the store path; read (never written) on the render path. DEBUG always validates.
-        private bool _validateModelType;
 #if NET8_0_OR_GREATER
          private volatile int _maxLength;
 #else
@@ -82,7 +162,7 @@ namespace Heddle
             if (context == null)
                 throw new ArgumentNullException(nameof(context));
 
-            CompileResult = Compile(context);
+            Compile(context);
         }
 
         public HeddleTemplate()
@@ -91,43 +171,38 @@ namespace Heddle
 
         public HeddleTemplate(string document, CompileContext context = null)
         {
-            CompileResult = Compile(new CompileScope(context ?? new CompileContext()), document);
+            CompileResult = Compile(new CompileScope(BeginCompilation(context ?? new CompileContext())), document);
         }
 
-        // Phase 7 D7 — precompiled adapter mode: a resolver hit binds the entry's generated root strategy directly,
-        // with no parse and no Roslyn compile. CompileResult reports success so host code cannot tell the difference;
-        // the strategy self-manages any ScopeLocals frame (WithLocalsFrame is baked into the root, D5).
-        // Read by the model-type guard in Render — always in DEBUG, and in Release by the opt-in
-        // TemplateOptions.ValidateModelType guard (P4-Q2). A precompiled strategy carries no CompileContext
-        // ScopeType to check against, so the guard is skipped on the precompiled path in both configurations.
-        private readonly bool _precompiled;
-
         internal HeddleTemplate(IProcessStrategy precompiledStrategy,
-            System.Text.Encodings.Web.TextEncoder encoder = null, RenderBudget renderBudget = null)
+            System.Text.Encodings.Web.TextEncoder encoder = null, RenderBudget renderBudget = null,
+            TemplateOptions options = null, Type modelType = null, OutputProfile? profile = null)
         {
             if (precompiledStrategy == null)
                 throw new ArgumentNullException(nameof(precompiledStrategy));
-            _processStrategy = precompiledStrategy;
-            _encoder = encoder;   // B2: carry the request's encoder onto the precompiled-adapter render (resolver path)
-            _renderBudget = renderBudget;   // C1: carry the request's budget onto the precompiled-adapter render
-            _precompiled = true;
+            _state = new RenderState(precompiledStrategy, modelType, options, encoder, renderBudget, profile);
             CompileResult = new HeddleCompileResult(true, null, null);
         }
 
-        public bool Empty => _runtimeDocument?.Empty ?? true;
-        public bool Compiled => _runtimeDocument != null;
-
-        public CompileContext Context => _context.CompileContext;
+        public bool Empty => _state is not { } state || ReferenceEquals(state.Strategy, RuntimeDocument.EmptyStrategy);
+        public bool Compiled => _state != null;
+        public CompileContext Context
+        {
+            get
+            {
+                var state = _state;
+                return CacheOwner != null && state?.Document != null ? state.CachedContext() : state?.Context;
+            }
+        }
 
         #region IDisposable Members
 
-        // Phase 4 D1: non-blocking, idempotent dispose that is safe to call concurrently with active renders.
-        // Setting the flag first orders against EnterRender's increment-then-re-read: any render still executing
-        // observed the flag clear after its increment, so that increment precedes the runners read below and
-        // Dispose defers teardown to the last ExitRender. No spin, no wait, no drain.
+        // Non-blocking, idempotent dispose that is safe to call concurrently with active renders.
+        // Setting the flag first orders against EnterRender's increment-then-re-read.
         public void Dispose()
         {
-            Interlocked.Exchange(ref _disposeAfterComplete, 1); // fence out new renders; idempotent
+            Interlocked.Exchange(ref _disposeAfterComplete, 1);
+            CacheOwner?.RemoveFromCache(this);
             if (Volatile.Read(ref _runners) == 0)
                 Teardown();
         }
@@ -154,8 +229,7 @@ namespace Heddle
         {
             if (Interlocked.Decrement(ref _runners) == 0)
             {
-                // Phase 1 D5: when the last render exits, release any superseded documents a reload parked.
-                // The volatile null-check keeps non-reloading templates lock-free on this path.
+                // Volatile null-check keeps non-reloading templates lock-free on this path.
                 if (_supersededDocs != null)
                     lock (_publishGate)
                     {
@@ -169,62 +243,63 @@ namespace Heddle
         private void Teardown()
         {
             if (Interlocked.CompareExchange(ref _teardownDone, 1, 0) != 0)
-                return; // already torn down — idempotent across Dispose / deferred exit / finalizer
-            // The watcher is disposed OUTSIDE _publishGate: on .NET Framework, FileSystemWatcher.Dispose
-            // blocks on the component lock its event dispatch holds while a callback (Reload → Compile)
-            // waits on _publishGate — nesting the two locks deadlocks (netfx-only; .NET Core+ dispatch is
-            // lock-free). Safe unnested: Dispose() set _disposeAfterComplete before Teardown, so a callback
-            // acquiring the gate from here on discards its fresh artifact via the store block's guard, and
-            // once this Dispose returns no further callback can start.
-            _watcher?.Dispose();
-            // Phase 1 D5: the gate makes teardown disposal and the store block's post-Teardown guard mutually
-            // exclusive — a late watcher callback either observes the dispose flag and discards its fresh
-            // artifact, or publishes fully before this disposal runs (never a leak, never a resurrection).
+                return; // already torn down — idempotent
+            FileWatch watcher;
             lock (_publishGate)
             {
-                _runtimeDocument?.Dispose();
-                // Drain-dispose the remaining superseded docs. Teardown never runs while a render executes
-                // (Phase 4 proof), so DrainLocked's _runners gate reads 0 here and the queue empties.
+                watcher = _watcher;
+                _watcher = null;
+            }
+            // Dispose outside the gate to avoid a deadlock on .NET Framework.
+            watcher?.Dispose();
+            lock (_publishGate)
+            {
+                CurrentDocument?.Dispose();
                 DrainLocked();
             }
             GC.SuppressFinalize(this);
         }
 
-        // Phase 1 D5(b): dispose queued superseded documents iff no render can hold one. Caller holds _publishGate,
-        // so no concurrent publisher can append while the loop runs (the drain-TOCTOU closure).
+        // Dispose queued documents iff no render can hold one (caller holds _publishGate).
         private void DrainLocked()
         {
             var q = _supersededDocs;
             if (q == null || Volatile.Read(ref _runners) != 0)
                 return; // a render may still hold a superseded doc; a later publish / ExitRender / Teardown drains
             while (q.TryDequeue(out var doc))
-                doc?.Dispose();
+            {
+                try
+                {
+                    doc?.Dispose();
+                }
+                catch (Exception error)
+                {
+                    // Cleanup runs after publication, sometimes on the last reader's thread.
+                    // A broken disposal hook must not invalidate the new document or its render.
+                    System.Diagnostics.Trace.TraceError("Superseded template disposal failed: {0}", error);
+                }
+            }
         }
 
 
         #endregion
 
         /// <summary>
-        /// Generates result string (source template replaced with data). Data non-serialized
+        /// Render the template against data and return the result as a string.
         /// </summary>
-        /// <param name="data">Input object</param>
-        /// <param name="callerData"></param>
-        /// <param name="chained"></param>
-        /// <returns>Generated string</returns>
+        /// <param name="data">The root model object.</param>
+        /// <param name="chained">Optional chained context.</param>
+        /// <param name="callerData">Optional caller context.</param>
+        /// <returns>The rendered output.</returns>
         public string Generate(object data, object chained = null, object callerData = null)
         {
-            // The string path wraps the shared render core (phase 8 D11/WI3) with what only it needs: a seeded
-            // ScopeRenderer, the adaptive high-water read/update, and ToString/Clear. The core is bit-identical to the
-            // pre-phase inline body; sink renders never read or update the high-water state (D4).
+            // String path wraps render core with high-water tracking; sink renders skip that.
 #if NET8_0_OR_GREATER
             var renderer = new ScopeRenderer(_maxLength);
 #else
             var renderer = new ScopeRenderer(_maxElementCount);
 #endif
-            renderer.SetOutputEncoder(_encoder);   // B2: stamp the effective encoder on the sink
-            // C1: wrap in the budget seam only when a budget is configured — the null path keeps the bare sink (no
-            // wrapper, no allocation). ToString/Clear/high-water still read the underlying ScopeRenderer directly.
-            Render(data, chained, callerData, _renderBudget == null ? (IScopeRenderer)renderer : new BudgetedRenderer(renderer, _renderBudget));
+            Render(data, chained, callerData, renderer, root: true);
 #if NET8_0_OR_GREATER
             var newMax = Math.Max(_maxLength, renderer.TotalLength);
             if (newMax > _maxLength)
@@ -246,7 +321,7 @@ namespace Heddle
         }
 
         /// <summary>
-        /// Renders into a <see cref="TextWriter"/> with no full-output string materialization (phase 8 D3). The caller
+        /// Renders into a <see cref="TextWriter"/> with no full-output string materialization. The caller
         /// owns the writer: nothing is flushed or disposed. Same compile-guard exceptions as the string path;
         /// <see cref="ArgumentNullException"/> when <paramref name="writer"/> is null; a null model remains legal.
         /// </summary>
@@ -255,13 +330,12 @@ namespace Heddle
             if (writer == null)
                 throw new ArgumentNullException(nameof(writer));
             var renderer = new TextWriterScopeRenderer(writer);
-            renderer.SetOutputEncoder(_encoder);   // B2: stamp the effective encoder on the sink
-            Render(data, chained, callerData, _renderBudget == null ? (IScopeRenderer)renderer : new BudgetedRenderer(renderer, _renderBudget));
+            Render(data, chained, callerData, renderer, root: true);
         }
 
         /// <summary>
         /// Renders UTF-8 into an <see cref="System.Buffers.IBufferWriter{T}"/> of <see cref="byte"/> (e.g. a
-        /// <c>PipeWriter</c>) with no full-output materialization (phase 8 D3). The caller owns the writer and any
+        /// <c>PipeWriter</c>) with no full-output materialization. The caller owns the writer and any
         /// <c>FlushAsync</c>: nothing is flushed, completed, or disposed. Same compile-guard exceptions as the string
         /// path; <see cref="ArgumentNullException"/> when <paramref name="writer"/> is null; a null model remains legal.
         /// </summary>
@@ -270,54 +344,49 @@ namespace Heddle
         {
             if (writer == null)
                 throw new ArgumentNullException(nameof(writer));
-            var renderer = new Utf8ScopeRenderer(writer);
-            renderer.SetOutputEncoder(_encoder);   // B2: stamp the effective encoder on the sink
-            Render(data, chained, callerData, _renderBudget == null ? (IScopeRenderer)renderer : new BudgetedRenderer(renderer, _renderBudget));
+            var renderer = new Utf8ScopeRenderer(writer, continuous: true);
+            Render(data, chained, callerData, renderer, root: true);
+            renderer.Complete();
         }
 
         /// <summary>
-        /// The shared render core (phase 8 D11): compile guards, the model-type check (always in DEBUG; in Release
-        /// when <see cref="TemplateOptions.ValidateModelType"/> is opted in), the dispose guard, the
-        /// runner/dispose bookkeeping, root <see cref="Scope"/> construction over the supplied renderer (including
-        /// phase 3's root-frame provisioning), and <c>_processStrategy.Render</c>. Three callers: the string
-        /// <see cref="Generate(object,object,object)"/>, the two sink overloads, and <c>PartialExtension.RenderData</c>
-        /// (streaming partials, D11).
+        /// Shared render core: compile/dispose guards, model-type check, runner bookkeeping, root <see cref="Scope"/> construction.
         /// </summary>
-        internal void Render(object data, object chained, object callerData, IScopeRenderer renderer)
+        internal void Render(object data, object chained, object callerData, IScopeRenderer renderer,
+            bool root = false)
         {
-            // Liveness guard only (was this template ever compiled?) — a plain volatile read, not the swap snapshot.
-            if (_processStrategy == null)
-            {
-                if (CompileResult == null)
-                    throw new TemplateInitException("Compile first");
-                throw new TemplateCompileException(CompileResult.ErrorList);
-            }
-
             EnterRender();
             try
             {
-                // Phase 1 D5: the document snapshot is taken AFTER EnterRender's increment so the superseded-doc
-                // drain's _runners gate provably covers every render that could hold it. One volatile read of the
-                // document yields a coherent (Strategy, NeedsLocals) pair; _context is read once so the model-type
-                // guard and the render share one coherent context.
-                var doc = _runtimeDocument;
-                var ctx = _context;
-                var strategy = doc != null ? doc.Strategy : _processStrategy; // precompiled: doc == null, strategy is the field
-                var validateModelType = _validateModelType;
-#if DEBUG
-                validateModelType = true; // DEBUG always validates (historical guard); Release honors the opt-in
-#endif
-                if (validateModelType && !_precompiled && data != null && !ctx.ScopeType.Type.IsType(data))
+                var state = _state;
+                if (state == null)
                 {
-                    throw new TemplateProcessingException
-                        (string.Format
-                            (CultureInfo.InvariantCulture, "Type mismatch. Need {0} but got {1}",
-                                ctx.ScopeType.Type?.FullName ?? ctx.ScopeType.ToString(),
-                                data.GetType().FullName));
+                    var result = CompileResult;
+                    if (result == null)
+                        throw new TemplateInitException("Compile first");
+                    throw new TemplateCompileException(result.ErrorList);
+                }
+                if (state.ModelType != null && state.ModelType != typeof(object) && data != null && !state.ModelType.IsType(data))
+                    throw ModelTypeMismatch(state.ModelType.FullName ?? state.ModelType.Name, data);
+
+                // Partials stream into the caller's sink and share its encoder and counters.
+                if (root)
+                {
+                    if (state.Encoder != null)
+                    {
+                        switch (renderer)
+                        {
+                            case ScopeRenderer text: text.SetOutputEncoder(state.Encoder); break;
+                            case TextWriterScopeRenderer writer: writer.SetOutputEncoder(state.Encoder); break;
+                            case Utf8ScopeRenderer utf8: utf8.SetOutputEncoder(state.Encoder); break;
+                        }
+                    }
+                    if (state.Budget != null)
+                        renderer = new BudgetedRenderer(renderer, state.Budget);
                 }
                 var scope = new Scope(data, callerData, data, chained, renderer, null,
-                    (doc?.NeedsLocals ?? false) ? new ScopeLocals() : null);
-                strategy.Render(scope);
+                    state.Document?.NeedsLocals == true ? new ScopeLocals() : null);
+                state.Strategy.Render(scope);
             }
             finally
             {
@@ -325,178 +394,287 @@ namespace Heddle
             }
         }
 
+        /// <summary>The one model-type fault, raised identically by both tiers: the dynamic path names the type its
+        /// <c>@model</c> directive (or the host's context) pinned, the precompiled adapter names the type the
+        /// manifest says the generated code was compiled against, and a caller cannot tell which tier answered.</summary>
+        private static TemplateProcessingException ModelTypeMismatch(string needed, object data) =>
+            new TemplateProcessingException(string.Format(CultureInfo.InvariantCulture,
+                "Type mismatch. Need {0} but got {1}", needed, data.GetType().FullName));
+
         public HeddleCompileResult Recompile(ExType newModelType)
         {
-            CompileResult = Compile(new CompileScope(new CompileContext(newModelType)), _document);
-            return CompileResult;
+            var state = _state;
+            if (state?.Source == null)
+                throw new TemplateInitException("Recompiling by type requires a source template.");
+            var context = state.Rebind(newModelType);
+            return CompileResult = Compile(new CompileScope(context), state.Source, replaceBinding: true);
         }
 
         public HeddleCompileResult Recompile(string newDocument, CompileContext context = null)
         {
-            CompileResult = Compile(new CompileScope(context ?? new CompileContext()), newDocument);
-            return CompileResult;
+            var binding = BeginCompilation(context ?? new CompileContext());
+            return CompileResult = Compile(new CompileScope(binding), newDocument, replaceBinding: true);
         }
 
-        public HeddleCompileResult Compile(CompileContext context)
-        {
-            if (_runtimeDocument != null)
-                throw new TemplateInitException("Template already compiled.");
+        public HeddleCompileResult Compile(CompileContext context) => CompileInitial(context, null, fromFile: true);
 
-            string document = null;
+        public HeddleCompileResult Compile(string document, ExType modelType = null) =>
+            CompileInitial(new CompileContext(modelType), document, fromFile: false);
+
+        // Engine-internal compile for code-generation meta-templates.
+        internal HeddleCompileResult Compile(string document, CompileContext context) =>
+            CompileInitial(context, document, fromFile: false);
+
+        private HeddleCompileResult CompileInitial(CompileContext context, string text, bool fromFile)
+        {
+            FileWatch previous;
+            lock (_publishGate)
+            {
+                if (Compiled || _initializing)
+                    throw new TemplateInitException("Template already compiled.");
+                _initializing = true;
+                // A failed file compile may still be watching for a corrective edit.
+                previous = _watcher;
+                _watcher = null;
+            }
             try
             {
-                _reader = new FileReader(context.Options);
-                document = _reader.ReadEntireFile();
-                // Phase 1 D3: capture the ORIGINAL root model type BEFORE the first compile — a root @model
-                // directive reassigns RootScopeType in place during the compile (ModelExtension), and a reload
-                // must re-derive the directive from the freshly-parsed source, not carry the flipped type.
-                if (context.Options.EnableFileChangeCheck)
-                    _watchModelType = context.RootScopeType;
-                CompileResult = Compile(new CompileScope(context), document);
+                previous?.Dispose();
+                if (fromFile)
+                    return CompileFile(context);
+                return CompileResult = Compile(new CompileScope(BeginCompilation(context)), text);
+            }
+            finally
+            {
+                lock (_publishGate)
+                    _initializing = false;
+            }
+        }
+
+        private HeddleCompileResult CompileFile(CompileContext context)
+        {
+            if (context != null)
+                context = BeginCompilation(context);
+
+            // The form-cursor seam: while materializing, a named child the hook requests is served from
+            // the same artifact (pushed as its document) instead of being read off disk. Unarmed for a
+            // name the artifact does not carry, so the dynamic tier still reads the file. Nothing here
+            // changes the supply above: a registry-bound child keeps binding the precompiled way.
+            var cursor = FormCursor.Current;
+            if (cursor != null && context != null && context.Options != null &&
+                cursor.TryEnterNamedChild(context.Options.TemplateName, out var childText))
+            {
+                try
+                {
+                    return CompileResult = Compile(new CompileScope(context), childText);
+                }
+                finally
+                {
+                    cursor.ExitBody();
+                }
+            }
+
+            string document = null;
+            HeddleCompileResult result;
+            try
+            {
+                // The reader, watcher and reload compile must use the same private snapshot.
+                // Neither the caller nor the public Context should be able to retarget it.
+                CompileContext binding = null;
                 if (context.Options.EnableFileChangeCheck)
                 {
-                    // Phase 1 D1: the watch filter derives from the SAME name the reader reads
-                    // (RootPath / (TemplateName + FileNamePostfix)) so the two can never diverge again.
-                    var watchedFile = _reader.GetFileName();
-                    var directory = Path.GetDirectoryName(watchedFile);
-                    _watchFileName = Path.GetFileName(watchedFile);
-                    _watchOptions = context.Options;
-                    _watchControllerName = context.ControllerName;
-                    _watcher = new FileSystemWatcher(directory)
-                    {
-                        NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite,
-                        Filter = _watchFileName
-                    };
-                    _watcher.Changed += FileChanged;
-                    _watcher.Created += FileCreated;
-                    _watcher.Deleted += FileDeleted;
-                    _watcher.Renamed += FileRenamed;
-                    // Phase 1 D2: arm the watcher (it raises nothing until enabled). Armed even when the first
-                    // compile soft-failed (template errors) so an edit-to-fix save recovers the template; a
-                    // thrown read failure lands in the catch below and never reaches this statement.
-                    _watcher.EnableRaisingEvents = true;
+                    var options = context.Options.Snapshot();
+                    options.RootPath = Path.GetFullPath(options.RootPath);
+                    binding = FreshContext(context, options);
                 }
+                var reader = new FileReader(binding?.Options ?? context.Options);
+                document = reader.ReadEntireFile();
+                // While materializing, this file fallback is unaffiliated with the artifact: the child
+                // was compiled from disk at build too, so it compiles live here — under a bypass frame,
+                // so its positions can never collide with the outer document's recorded keys.
+                if (cursor != null)
+                    cursor.EnterUnaffiliated();
+                try
+                {
+                    if (binding != null)
+                        return CompileWatched(new CompileScope(context), document, reader, binding);
+                    result = Compile(new CompileScope(context), document);
+                }
+                finally
+                {
+                    if (cursor != null)
+                        cursor.ExitBody();
+                }
+                CompileResult = result;
             }
             catch (Exception e)
             {
-                CompileResult = new HeddleCompileResult(false, document, null);
-                CompileResult.Errors.Add(e.ToError(default(BlockPosition)));
+                result = new HeddleCompileResult(false, document, null);
+                result.Errors.Add(e.ToError(default(BlockPosition)));
+                CompileResult = result;
             }
-            return CompileResult;
+            return result;
         }
 
-        public HeddleCompileResult Compile(string document, ExType modelType = null)
+        private HeddleCompileResult CompileWatched(CompileScope scope, string document, FileReader reader, CompileContext binding)
         {
-            if (_runtimeDocument != null)
-                throw new TemplateInitException("Template already compiled.");
-            return Compile(new CompileScope(new CompileContext(modelType)), document);
+            FileWatch pending = null;
+            bool attempted = false;
+            try
+            {
+                var result = Compile(scope, document, beforePublish: ArmLocked);
+                if (!result.Success || !attempted)
+                {
+                    lock (_publishGate)
+                    {
+                        // A soft compile error should still recover on a later save.
+                        // A failed watcher start must leave the template retryable.
+                        if (!attempted && _state == null && Volatile.Read(ref _disposeAfterComplete) == 0)
+                            ArmLocked(result);
+                        else if (_state == null)
+                            CompileResult = result;
+                    }
+                }
+                return result;
+            }
+            finally
+            {
+                // A failed activation still owns its handles. Dispose outside the gate.
+                pending?.Dispose();
+            }
+
+            // Called under the publication gate, after delayed hooks and before
+            // the first render state becomes visible to readers or the resolver.
+            void ArmLocked(HeddleCompileResult result)
+            {
+                attempted = true;
+                pending = new FileWatch(reader, binding);
+                pending.Changed += FileChanged;
+                pending.Created += FileCreated;
+                pending.Deleted += FileDeleted;
+                pending.Renamed += FileRenamed;
+                pending.EnableRaisingEvents = true;
+                _watcher = pending;
+                pending = null;
+                CompileResult = result;
+            }
         }
 
-        // Engine-internal compile with an explicit context. Used by the C# code-generation meta-templates,
-        // which emit raw C# source and must render under OutputProfile.Text with directive-line trimming off,
-        // independent of the engine's public output defaults.
-        internal HeddleCompileResult Compile(string document, CompileContext context)
+        // Never reuse a previous document's delayed queue or diagnostics. On the first
+        // compile retain the caller's context so recording and language features work.
+        private static CompileContext BeginCompilation(CompileContext context)
         {
-            if (_runtimeDocument != null)
-                throw new TemplateInitException("Template already compiled.");
-            return Compile(new CompileScope(context), document);
+            if (context.Compiled || context.TemplateStarted)
+                context = FreshContext(context);
+            context.TemplateStarted = true;
+            return context;
         }
+
+        private static CompileContext FreshContext(CompileContext context, TemplateOptions options = null) =>
+            new CompileContext(options ?? context.Options, context.RootScopeType)
+            {
+                ScopeType = context.ScopeType,
+                OutputProfile = context.OutputProfile,
+                ControllerName = context.ControllerName,
+                ImportReader = context.ImportReader,
+                ImportIdentifier = context.ImportIdentifier
+            };
 
         public HeddleCompileResult TryCompilation(CompileContext context)
         {
-            if (_runtimeDocument != null)
+            if (Compiled)
                 throw new TemplateInitException("Template already compiled.");
             var reader = new FileReader(context.Options);
             var document = reader.ReadEntireFile();
-            // Isolate the dry run (P4-Q1): reconstruct from the caller's options + root model type (+ ControllerName),
-            // and mirror the caller's *current* ScopeType and OutputProfile so the probe compiles the same context
-            // state a real Compile(context) would — even if the caller mutated ScopeType (so it diverges from
-            // RootScopeType) or flipped OutputProfile after construction. The caller's own CompileContext is never
-            // mutated (Compiled / DelayedTemplates / CompileErrors), so a subsequent real Compile of that context
-            // finalizes from scratch.
-            var probe = new CompileContext(context.Options, context.RootScopeType)
-            {
-                ScopeType = context.ScopeType,          // mirror a caller-mutated model type; setter leaves the already-non-null RootScopeType intact
-                OutputProfile = context.OutputProfile,  // mirror a caller-flipped @profile default
-                ControllerName = context.ControllerName,
-            };
-            return Compile(new CompileScope(probe), document, true);
+            return Compile(new CompileScope(FreshContext(context)), document, true);
         }
 
         public HeddleCompileResult TryCompilation(string document, TemplateOptions options = null, ExType modelType = null)
         {
-            if (_runtimeDocument != null)
+            if (Compiled)
                 throw new TemplateInitException("Template already compiled.");
             return Compile(new CompileScope(new CompileContext(options ?? new TemplateOptions(),
                 modelType)), document, true);
         }
 
-        private HeddleCompileResult Compile(CompileScope compileScope, string document, bool simulate = false)
+        private HeddleCompileResult Compile(CompileScope compileScope, string document, bool simulate = false,
+            bool replaceBinding = false, FileWatch reload = null, Action<HeddleCompileResult> beforePublish = null)
         {
             try
             {
+                var initialProfile = compileScope.CompileContext.OutputProfile;
                 var parseContext = DocumentParser.Parse(document, compileScope.CompileContext, out var optimizedDocument);
                 try
                 {
                     RuntimeDocument rtdoc = HeddleCompiler.Compile(optimizedDocument, compileScope,
-                        parseContext, null);
-                    bool stored = false;   // true once the artifact is owned elsewhere (published to fields) → the finally must not dispose it
+                        parseContext, null, document);
+                    FileWatch retired = null;
+                    bool stored = false;   // true once published to fields; finally must not dispose
                     try
                     {
                         if (compileScope.CompileErrors.Count > 0)
                         {
                             var result = new HeddleCompileResult(false, document, parseContext);
                             result.Errors.AddRange(compileScope.CompileErrors);
-                            return result;                       // finally disposes compileScope + rtdoc
+                            return result;
                         }
-                        compileScope.Compile();                  // P4-Q1 parity: CompleteInit + FullCSharp Roslyn, in dry runs too — MAY THROW
+                        compileScope.Compile();   // MAY THROW
                         if (compileScope.CompileErrors.Count > 0)
                         {
                             var result = new HeddleCompileResult(false, document, parseContext);
                             result.Errors.AddRange(compileScope.CompileErrors);
-                            return result;                       // finally disposes
+                            return result;
                         }
+                        var success = new HeddleCompileResult(true, document, parseContext);
                         if (!simulate)
                         {
-                            // Phase 1 D5(a): serialize all publishers (watcher callbacks, Recompile, first
-                            // compile) so the field group publishes coherently and each superseded document is
-                            // enqueued exactly once. Renders never take this lock.
+                            // Serialize publishers (watcher callbacks, Recompile, first compile) so fields publish coherently.
+                            // Renders never take this lock.
                             lock (_publishGate)
                             {
-                                if (Volatile.Read(ref _disposeAfterComplete) != 0)
+                                if (Volatile.Read(ref _disposeAfterComplete) != 0 ||
+                                    (reload != null && !ReferenceEquals(reload, _watcher)))
                                 {
-                                    // Dispose()/Teardown() already ran (or is committed): do not publish onto a
-                                    // dead template — release the fresh artifact instead of leaking it.
-                                    compileScope.Dispose();
-                                    rtdoc?.Dispose();
-                                    stored = true;               // the finally must NOT dispose again
-                                    return new HeddleCompileResult(true, document, parseContext);
+                                    // Disposal or a retry can retire this source during compilation.
+                                    if (rtdoc != null)
+                                        rtdoc.Dispose();
+                                    else
+                                        compileScope.Dispose();
+                                    stored = true;
+                                    return success;
                                 }
-                                var superseded = _runtimeDocument;   // the document about to be replaced (null on first compile)
-                                _context = compileScope;
-                                _document = optimizedDocument;
-                                _runtimeDocument = rtdoc;            // volatile publish — document first
-                                _processStrategy = rtdoc?.Strategy;  // volatile publish — then strategy
-                                _encoder = compileScope.CompileContext.Options.Encoder;   // B2: resolve the effective encoder once
-                                _renderBudget = compileScope.CompileContext.Options.RenderBudget;   // C1: resolve the budget once
-                                _validateModelType = compileScope.CompileContext.Options.ValidateModelType;   // P4-Q2: resolve the opt-in guard once
+                                // An explicit replacement is no longer the file and policy that
+                                // the resolver cached. Watcher reloads keep their original binding.
+                                var next = new RenderState(rtdoc, compileScope.CompileContext, document, initialProfile);
+                                beforePublish?.Invoke(success);
+                                if (replaceBinding)
+                                {
+                                    CacheOwner?.RemoveFromCache(this);
+                                    retired = _watcher;
+                                    _watcher = null;
+                                }
+                                var superseded = CurrentDocument;
+                                _state = next;
+                                stored = true;
                                 if (superseded != null)
                                 {
                                     _supersededDocs = _supersededDocs ?? new ConcurrentQueue<RuntimeDocument>();
                                     _supersededDocs.Enqueue(superseded);
                                 }
-                                DrainLocked();                       // dispose queued docs iff no render can hold them
-                                stored = true;                       // retained by the template — do NOT dispose in finally
+                                DrainLocked();
                             }
                         }
-                        return new HeddleCompileResult(true, document, parseContext);
+                        return success;
                     }
                     finally
                     {
+                        retired?.Dispose();
                         if (!stored)
                         {
-                            compileScope.Dispose();
-                            rtdoc?.Dispose();
+                            if (rtdoc != null)
+                                rtdoc.Dispose();
+                            else
+                                compileScope.Dispose();
                         }
                     }
                 }
@@ -533,71 +711,75 @@ namespace Heddle
 
         public event FileSystemEventHandler OnFileChanged;
 
-        // Phase 1 D4: sender is the template on every public event (never the internal watcher). Delete keeps the
-        // last-good document renderable (no reload); a rename recompiles only when it lands ON the watched name
-        // (the atomic-save idiom); a create/re-create raises OnFileChanged (no OnFileCreated exists) and reloads.
+        // Public events use template as sender (not the watcher); delete keeps last-good (no reload);
+        // rename/create/recreate recompiles; no public OnFileCreated.
+        private FileWatch ActiveWatch(object sender)
+        {
+            lock (_publishGate)
+                return Volatile.Read(ref _disposeAfterComplete) == 0 && ReferenceEquals(sender, _watcher)
+                    ? _watcher : null;
+        }
+
         private void FileDeleted(object sender, FileSystemEventArgs e)
         {
-            OnFileDeleted?.Invoke(this, e);     // keep the last-good document renderable; do not reload (P1-Q2)
+            if (ActiveWatch(sender) != null)
+                OnFileDeleted?.Invoke(this, e);
         }
 
         private void FileRenamed(object sender, RenamedEventArgs e)
         {
+            var watch = ActiveWatch(sender);
+            if (watch == null)
+                return;
             OnFileRenamed?.Invoke(this, e);
-            if (string.Equals(Path.GetFileName(e.FullPath), _watchFileName, StringComparison.OrdinalIgnoreCase))
-                Reload();                       // atomic-save: the rename landed the new content ON the target
+            if (string.Equals(Path.GetFileName(e.FullPath), watch.Filter, StringComparison.OrdinalIgnoreCase))
+                Reload(watch);
         }
 
         private void FileChanged(object sender, FileSystemEventArgs e)
         {
+            var watch = ActiveWatch(sender);
+            if (watch == null)
+                return;
             OnFileChanged?.Invoke(this, e);
-            Reload();
+            Reload(watch);
         }
 
-        private void FileCreated(object sender, FileSystemEventArgs e)
-        {
-            OnFileChanged?.Invoke(this, e);     // no OnFileCreated in the public surface; a (re)create is a content change
-            Reload();
-        }
+        private void FileCreated(object sender, FileSystemEventArgs e) => FileChanged(sender, e);
 
-        // Phase 1 D3 + D5: recompile the watched file into a FRESH context reconstructed from the captured
-        // original options + pre-@model root model type (+ ControllerName, which the public ctor drops), exactly
-        // as a from-scratch compile would. OutputProfile is re-derived from _watchOptions + the freshly-parsed
-        // @profile directive — never carried across a reload. An empty/whitespace read is a mid-write-truncation
-        // no-op that keeps last-good published; a failed compile or read keeps last-good and surfaces on
-        // CompileResult.
-        private void Reload()
+        private void Reload(FileWatch watch)
         {
+            // Event handlers can themselves retry or dispose the template.
+            if (ActiveWatch(watch) == null)
+                return;
             string document = null;
+            HeddleCompileResult result;
             try
             {
-                document = ReadForReload();
-                if (!string.IsNullOrWhiteSpace(document))
-                    CompileResult = Compile(new CompileScope(
-                        new CompileContext(_watchOptions, _watchModelType)
-                        {
-                            ControllerName = _watchControllerName,
-                        }), document);
-                // else: empty/whitespace save — no-op, last-good stays published (D4 empty-content policy)
+                document = ReadForReload(watch.Reader);
+                if (string.IsNullOrWhiteSpace(document))
+                    return;
+                var context = FreshContext(watch.Binding, watch.Binding.Options.Snapshot());
+                result = Compile(new CompileScope(context), document, reload: watch);
             }
             catch (Exception ex)
             {
-                CompileResult = new HeddleCompileResult(false, document, null);
-                CompileResult.Errors.Add(ex.ToError(default(BlockPosition)));   // last-good stays published
+                result = new HeddleCompileResult(false, document, null);
+                result.Errors.Add(ex.ToError(default(BlockPosition)));
             }
+            lock (_publishGate)
+                if (ReferenceEquals(watch, _watcher) && Volatile.Read(ref _disposeAfterComplete) == 0)
+                    CompileResult = result;
         }
 
-        // A watcher event is one-shot: if this read fails, no further event arrives to retry it, so a
-        // transient sharing violation (the saving editor, an antivirus/indexer scan of a freshly renamed
-        // file) would leave last-good published forever. Ride out that window briefly before giving up;
-        // a persistent failure still surfaces on CompileResult via Reload's catch.
-        private string ReadForReload()
+        // Watcher event is one-shot: transient sharing violations must be retried briefly before giving up.
+        private static string ReadForReload(FileReader reader)
         {
             for (var attempt = 0; ; attempt++)
             {
                 try
                 {
-                    return _reader.ReadEntireFile();
+                    return reader.ReadEntireFile();
                 }
                 catch (Exception e) when (attempt < 10 && e.InnerException is IOException)
                 {
@@ -606,9 +788,23 @@ namespace Heddle
             }
         }
 
+        /// <summary>
+        /// Makes an assembly's types visible to engine type resolution and offers its assembly-level
+        /// <c>[ExportExtensions]</c> to the extension registry. The engine loads nothing on its own, so an assembly
+        /// providing extensions or <c>@model</c> types that the host has not loaded from disk must be registered here.
+        /// Idempotent per assembly; repeatable, so a host may register in whatever order it establishes precedence.
+        /// </summary>
+        /// <exception cref="ArgumentNullException"><paramref name="assembly"/> is null.</exception>
+        /// <exception cref="Exceptions.TemplateOverrideException">Two unrelated types claim one extension name.</exception>
+        public static void Register(Assembly assembly)
+        {
+            AssemblyHelper.Register(assembly);
+        }
+
+        /// <summary>Registers the host's startup assembly. Equivalent to <see cref="Register"/>.</summary>
         public static void Configure(Assembly startupAssembly)
         {
-            AssemblyHelper.Configure(startupAssembly);
+            AssemblyHelper.Register(startupAssembly);
         }
     }
 }

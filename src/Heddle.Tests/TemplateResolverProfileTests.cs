@@ -8,7 +8,7 @@ using Xunit;
 namespace Heddle.Tests
 {
     /// <summary>
-    /// Resolver cache identity under output profiles (phase 2 D8, X08): one resolver serves the same file
+    /// Resolver cache identity under output profiles: one resolver serves the same file
     /// under both profiles from two profile-suffixed cache entries (no collision), repeat requests hit the
     /// cache, the additive three-parameter constructor supplies a default profile, per-call context options
     /// take precedence over that default, and <c>RemoveFromCache</c> still evicts by instance.
@@ -42,6 +42,45 @@ namespace Heddle.Tests
         };
 
         [Fact]
+        public void EquivalentBudgetsShareACachedTemplateWithoutSharingCallerMutations()
+        {
+            var resolver = new TemplateResolver(Root);
+            var ctx = Context(OutputProfile.Html);
+            ctx.Options.RenderBudget = new RenderBudget { MaxOutputChars = 1 };
+            var restricted = resolver.GetTemplate("profile-flagship.heddle", "", out _, ctx);
+            ctx.Options.RenderBudget.MaxOutputChars = 1000;
+            restricted.Context.Options.RenderBudget.MaxOutputChars = 2000;
+            Assert.NotSame(restricted, resolver.GetTemplate("profile-flagship.heddle", "", out _, ctx));
+            ctx.Options.RenderBudget = new RenderBudget { MaxOutputChars = 1 };
+            Assert.Same(restricted, resolver.GetTemplate("profile-flagship.heddle", "", out _, ctx));
+            Assert.Throws<Heddle.Exceptions.TemplateRenderBudgetException>(() => restricted.Generate(Model()));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void CacheKeepsEachRequestsBudgetAndEncoder(bool restrictedFirst)
+        {
+            var resolver = new TemplateResolver(Root);
+            HeddleTemplate Lookup(bool restricted, bool url = false)
+            {
+                var ctx = Context(OutputProfile.Html);
+                if (restricted)
+                    ctx.Options.RenderBudget = new RenderBudget { MaxOutputChars = 1 };
+                if (url)
+                    ctx.Options.Encoder = System.Text.Encodings.Web.UrlEncoder.Default;
+                return resolver.GetTemplate("profile-flagship.heddle", "", out _, ctx);
+            }
+
+            var first = Lookup(restrictedFirst);
+            var second = Lookup(!restrictedFirst);
+            Assert.Throws<Heddle.Exceptions.TemplateRenderBudgetException>(() =>
+                (restrictedFirst ? first : second).Generate(Model()));
+            Assert.Contains("&lt;script&gt;", (restrictedFirst ? second : first).Generate(Model()));
+            Assert.Contains("%3Cscript%3E", Lookup(false, true).Generate(Model()));
+        }
+
+        [Fact]
         public void SameFileUnderBothProfilesYieldsTwoEntriesAndDifferentOutput()
         {
             HeddleTemplate.Configure(typeof(TemplateResolverProfileTests).GetTypeInfo().Assembly);
@@ -52,7 +91,7 @@ namespace Heddle.Tests
 
             Assert.NotNull(textTemplate);
             Assert.NotNull(htmlTemplate);
-            Assert.NotSame(textTemplate, htmlTemplate); // distinct cache entries, no Dictionary.Add collision
+            Assert.NotSame(textTemplate, htmlTemplate);
 
             var model = Model();
             Assert.Contains("<script>alert(1)</script>", textTemplate.Generate(model));
@@ -93,7 +132,6 @@ namespace Heddle.Tests
         {
             HeddleTemplate.Configure(typeof(TemplateResolverProfileTests).GetTypeInfo().Assembly);
 
-            // Resolver default is Html, but the per-call context asks for Text — the context wins.
             var resolver = new TemplateResolver(Root, false, OutputProfile.Html);
             var template = resolver.GetTemplate("profile-flagship.heddle", "", out _, Context(OutputProfile.Text), TemplatePathType.None);
             Assert.Contains("<script>alert(1)</script>", template.Generate(Model()));
@@ -109,7 +147,7 @@ namespace Heddle.Tests
             resolver.RemoveFromCache(first);
             var second = resolver.GetTemplate("profile-flagship.heddle", "", out _, Context(OutputProfile.Text), TemplatePathType.None);
 
-            Assert.NotSame(first, second); // re-created because the cached instance was evicted
+            Assert.NotSame(first, second);
         }
     }
 }

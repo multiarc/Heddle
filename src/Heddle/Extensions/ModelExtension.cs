@@ -6,6 +6,7 @@ using Heddle.Data;
 namespace Heddle.Extensions
 {
     [ExtensionName("model")]
+    [ZeroOutput]
     public class ModelExtension : AbstractExtension
     {
         public override ExType InitStart(InitContext initContext, ExType dataType, ExType chainedType, ExType parent)
@@ -22,6 +23,7 @@ namespace Heddle.Extensions
                     ExType modelType = new ExType(initContext.ParameterTemplate, initContext.CompileScope.Namespaces);
                     initContext.CompileScope.ScopeType = modelType;
                     initContext.CompileScope.RootScopeType = modelType;
+                    initContext.CompileScope.CompileContext.HasModelDirective = true;
                 }
                 catch (InvalidOperationException e)
                 {

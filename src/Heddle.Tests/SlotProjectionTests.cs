@@ -9,7 +9,7 @@ using Xunit;
 namespace Heddle.Tests
 {
     /// <summary>
-    /// D11 parameterized slots: the picker projection (caller body rendered once per option, option as model),
+    /// Parameterized slots: the picker projection (caller body rendered once per option, option as model),
     /// the slot diagnostics HED5012–HED5014/HED5018, the composition case, and the runtime guard.
     /// </summary>
     public class SlotProjectionTests
@@ -34,6 +34,26 @@ namespace Heddle.Tests
                 }
             }
         };
+
+        [Fact]
+        public void NumericProjectionWidensTheBoxedValueBeforeBothCallerPaths()
+        {
+            const string document =
+                "@% <box(out:: long)>{{@out(1)}} :: object %@\n@% <wrap>{{[@out()]}} :: object %@\n" +
+                "@box(this){{@(this + 1)}}|@wrap(this){{@box(this){{@(this + 1)}}}}";
+            using var template = Compile(document, typeof(object));
+            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+            Assert.Equal("2|[2]", template.Generate(new object()).Trim());
+        }
+
+        [Fact]
+        public void CharacterProjectionWidensToARealNumber()
+        {
+            const string document = "@% <box(out:: double)>{{@out(this)}} :: char %@\n@box(this){{@(this + 1)}}";
+            using var template = Compile(document, typeof(char));
+            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+            Assert.Equal("66", template.Generate('A').Trim());
+        }
 
         [Fact]
         public void PickerRendersOncePerOption()
@@ -71,7 +91,7 @@ namespace Heddle.Tests
                      e.Error.Contains("inside a definition body"));
         }
 
-        [Fact] // HED5012 — legacy @out(true) (P20's runtime half)
+        [Fact] // HED5012 — legacy @out(true) form
         public void LegacyOutLiteralIsError()
         {
             var t = Compile("@% <box>{{@out(true)}} :: PropArticle %@\n@box(Article)", typeof(PropRoot));

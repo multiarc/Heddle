@@ -9,12 +9,7 @@ using Xunit;
 
 namespace Heddle.Tests
 {
-    /// <summary>
-    /// Shared plumbing for the phase 1 file-watcher fixtures: a fresh temp directory per test (the
-    /// committed <c>TestTemplate/</c> fixtures are read-only inputs and are never rewritten), reflection
-    /// access to the private watcher/handler members (the deterministic tests drive the exact production
-    /// <c>Reload()</c> path synchronously), and a polling <c>WaitFor</c> for the FSW-timed tests.
-    /// </summary>
+    /// <summary>Test support for file-watcher fixtures: temp directories, reflection access to private members, and polling.</summary>
     internal static class FileWatcherTestSupport
     {
         public static string NewTempDir()
@@ -24,9 +19,7 @@ namespace Heddle.Tests
             return dir;
         }
 
-        /// <summary>A per-test watched-file stem, unique across concurrently running tests AND across the
-        /// parallel per-TFM test hosts — no two watchers can ever agree on a file name, so a write in one
-        /// process can never be picked up by another's watcher.</summary>
+        /// <summary>Per-test stem unique across concurrent and parallel test hosts; prevents cross-process watcher collision.</summary>
         public static string NewStem() => "home-" + Guid.NewGuid().ToString("N").Substring(0, 8);
 
         public static void CleanupDir(string dir)
@@ -61,8 +54,7 @@ namespace Heddle.Tests
             return (FileSystemWatcher)field.GetValue(template);
         }
 
-        /// <summary>Disables the real watcher so a deterministic test's file rewrite cannot race the
-        /// reflection-invoked handler with an OS-delivered duplicate event.</summary>
+        /// <summary>Disables the watcher to prevent race between reflection-invoked and OS-delivered events.</summary>
         public static void Disarm(HeddleTemplate template)
         {
             var watcher = GetWatcher(template);
@@ -77,17 +69,17 @@ namespace Heddle.Tests
             method.Invoke(template, args);
         }
 
-        public static void InvokeChanged(HeddleTemplate template, string dir, string fileName)
-            => Invoke(template, "FileChanged", null, new FileSystemEventArgs(WatcherChangeTypes.Changed, dir, fileName));
+        public static void InvokeChanged(HeddleTemplate template, string dir, string fileName, FileSystemWatcher sender = null)
+            => Invoke(template, "FileChanged", sender ?? GetWatcher(template), new FileSystemEventArgs(WatcherChangeTypes.Changed, dir, fileName));
 
         public static void InvokeCreated(HeddleTemplate template, string dir, string fileName)
-            => Invoke(template, "FileCreated", null, new FileSystemEventArgs(WatcherChangeTypes.Created, dir, fileName));
+            => Invoke(template, "FileCreated", GetWatcher(template), new FileSystemEventArgs(WatcherChangeTypes.Created, dir, fileName));
 
         public static void InvokeDeleted(HeddleTemplate template, string dir, string fileName)
-            => Invoke(template, "FileDeleted", null, new FileSystemEventArgs(WatcherChangeTypes.Deleted, dir, fileName));
+            => Invoke(template, "FileDeleted", GetWatcher(template), new FileSystemEventArgs(WatcherChangeTypes.Deleted, dir, fileName));
 
         public static void InvokeRenamed(HeddleTemplate template, string dir, string newName, string oldName)
-            => Invoke(template, "FileRenamed", null, new RenamedEventArgs(WatcherChangeTypes.Renamed, dir, newName, oldName));
+            => Invoke(template, "FileRenamed", GetWatcher(template), new RenamedEventArgs(WatcherChangeTypes.Renamed, dir, newName, oldName));
 
         public static System.Collections.Concurrent.ConcurrentQueue<RuntimeDocument> GetSupersededQueue(HeddleTemplate template)
         {
@@ -97,13 +89,10 @@ namespace Heddle.Tests
 
         public static RuntimeDocument GetRuntimeDocument(HeddleTemplate template)
         {
-            var field = typeof(HeddleTemplate).GetField("_runtimeDocument", BindingFlags.NonPublic | BindingFlags.Instance);
-            return (RuntimeDocument)field.GetValue(template);
+            return template.CurrentDocument;
         }
 
-        /// <summary>Retries a file operation that can transiently collide with the engine's own reload read
-        /// (the watcher callback holds the file open briefly while re-reading it) — the same sharing-violation
-        /// window real editors face on Windows.</summary>
+        /// <summary>Retries file operations that collide with the engine's reload read.</summary>
         public static void RetryIO(Action operation, int timeoutMs = 5000)
         {
             var sw = Stopwatch.StartNew();
@@ -121,8 +110,7 @@ namespace Heddle.Tests
             }
         }
 
-        /// <summary>Polls <paramref name="condition"/> until it holds or the timeout elapses; returns whether
-        /// it held. FSW-timed tests assert the return with context.</summary>
+        /// <summary>Polls until <paramref name="condition"/> or timeout; FSW-timed tests assert the result.</summary>
         public static bool WaitFor(Func<bool> condition, int timeoutMs = 10000)
         {
             var sw = Stopwatch.StartNew();
@@ -136,18 +124,97 @@ namespace Heddle.Tests
         }
     }
 
-    /// <summary>
-    /// Phase 1 D1/D2 — the watcher filter is built from the same file name the reader reads
-    /// (<c>TemplateName + FileNamePostfix</c>) and the watcher is armed (<c>EnableRaisingEvents</c>);
-    /// non-file and flag-off compiles install no watcher at all.
-    /// </summary>
+    /// <summary>Tests watcher filter initialization and arming rules.</summary>
     public class FileWatcherFilterAndArmingTests
     {
         // Per-test watched-file stem: isolates this test from concurrent tests and parallel TFM hosts.
         private readonly string _stem = FileWatcherTestSupport.NewStem();
 
-        /// <summary>D1 + D2: a file compile of <c>home</c> + <c>.heddle</c> with the flag on watches
-        /// <c>home.heddle</c> (not the postfix-less <c>home</c> of the old bug) and is armed.</summary>
+        [Theory]
+        [InlineData("file")]
+        [InlineData("watched")]
+        [InlineData("inline")]
+        [InlineData("recompile")]
+        public void RetryAfterFailedWatchedCompileRetiresTheOldBinding(string mode)
+        {
+            var dir = FileWatcherTestSupport.NewTempDir();
+            try
+            {
+                var old = FileWatcherTestSupport.WatchOptions(dir, _stem);
+                old.OutputProfile = OutputProfile.Text;
+                File.WriteAllText(old.FullPath, "@(Missing)");
+                using var template = new HeddleTemplate(old, typeof(string));
+                Assert.False(template.CompileResult.Success);
+                var original = FileWatcherTestSupport.GetWatcher(template);
+                Assert.True(original.EnableRaisingEvents);
+                var next = FileWatcherTestSupport.WatchOptions(dir, _stem + "-next");
+                next.EnableFileChangeCheck = mode == "watched";
+                File.WriteAllText(next.FullPath, "@(this)");
+                var context = new CompileContext(next, typeof(string));
+                var result = mode switch
+                {
+                    "inline" => template.Compile("@(this)", typeof(string)),
+                    "recompile" => template.Recompile("@(this)", context),
+                    _ => template.Compile(context)
+                };
+                Assert.True(result.Success, result.ToString());
+                Assert.Equal("&lt;", template.Generate("<"));
+                var events = 0;
+                template.OnFileChanged += (_, _) => events++;
+                FileWatcherTestSupport.InvokeChanged(template, dir, original.Filter, original);
+                Assert.Equal("&lt;", template.Generate("<"));
+                Assert.Same(result, template.CompileResult);
+                Assert.Equal(0, events);
+                Assert.False(original.EnableRaisingEvents);
+                if (next.EnableFileChangeCheck)
+                {
+                    var current = FileWatcherTestSupport.GetWatcher(template);
+                    Assert.True(current.EnableRaisingEvents);
+                    FileWatcherTestSupport.Disarm(template);
+                    File.WriteAllText(next.FullPath, "next@(this)");
+                    FileWatcherTestSupport.InvokeChanged(template, dir, current.Filter, current);
+                    Assert.Equal("next&lt;", template.Generate("<"));
+                }
+                else
+                    Assert.Null(FileWatcherTestSupport.GetWatcher(template));
+            }
+            finally
+            {
+                FileWatcherTestSupport.CleanupDir(dir);
+            }
+        }
+
+
+        [Fact]
+        public void WatchedReloadPreservesAmbientProfileAndCurrentModel()
+        {
+            var dir = FileWatcherTestSupport.NewTempDir();
+            try
+            {
+                var options = FileWatcherTestSupport.WatchOptions(dir, _stem);
+                options.OutputProfile = OutputProfile.Text;
+                File.WriteAllText(options.FullPath, "@(this)");
+                using var template = new HeddleTemplate(new CompileContext(options, typeof(object))
+                {
+                    ScopeType = typeof(string), OutputProfile = OutputProfile.Html
+                });
+                FileWatcherTestSupport.Disarm(template);
+                Assert.Equal("&lt;", template.Generate("<"));
+                string other = Directory.CreateDirectory(Path.Combine(dir, "other")).FullName;
+                File.WriteAllText(Path.Combine(other, _stem + ".heddle"), "wrong file");
+                template.Context.Options.RootPath = other;
+                FileWatcherTestSupport.InvokeChanged(template, dir, _stem + ".heddle");
+                Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+                Assert.Equal("&lt;", template.Generate("<"));
+                Assert.Throws<Heddle.Exceptions.TemplateProcessingException>(() => template.Generate(1));
+            }
+            finally
+            {
+                FileWatcherTestSupport.CleanupDir(dir);
+            }
+        }
+
+        /// <summary>Watches <c>home.heddle</c> (not postfix-less) and is armed when flag on.</summary>
         [Fact]
         public void FilterEqualsTemplateNamePlusPostfix()
         {

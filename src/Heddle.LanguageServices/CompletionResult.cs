@@ -3,8 +3,8 @@ using System.Collections.Generic;
 namespace Heddle.LanguageServices
 {
     /// <summary>
-    /// Item classes completion produces (D12); the protocol layer maps each to the numeric LSP
-    /// <c>CompletionItemKind</c> pinned in protocol.md (Property → 10, Definition → 7, Extension → 3,
+    /// Item classes completion produces; the protocol layer maps each to the numeric LSP
+    /// <c>CompletionItemKind</c> (Property → 10, Definition → 7, Extension → 3,
     /// Function → 3, Prop → 5, Keyword → 14).
     /// </summary>
     public enum CompletionItemKind
@@ -17,9 +17,27 @@ namespace Heddle.LanguageServices
         Keyword
     }
 
-    /// <summary>One completion item; label/detail/insert-text semantics per the protocol.md item-shapes table.</summary>
+    /// <summary>Region fill replacement ranges in the original document. All positions
+    /// and lengths count UTF-16 code units. Apply the later range first.</summary>
+    /// <param name="Start">Zero-based start of the primary replacement.</param>
+    /// <param name="Length">Number of code units replaced with <see cref="CompletionItem.InsertText"/>.</param>
+    /// <param name="BaseStart">Start of the base name, or null when the primary edit includes both names.</param>
+    /// <param name="BaseLength">Number of code units replaced with <see cref="CompletionItem.Label"/> at the base.</param>
+    public readonly record struct RegionEdit(int Start, int Length, int? BaseStart, int BaseLength);
+
+    /// <summary>Identifier span in the original document, in zero-based UTF-16 code units.</summary>
+    public readonly record struct CompletionRange(int Start, int Length);
+
+    /// <summary>One completion item: a label, an optional detail line, and the text to insert.</summary>
     public sealed class CompletionItem
     {
+        /// <summary>Exact replacement ranges for a region completion. Null for other items.</summary>
+        public RegionEdit? RegionEdit { get; internal init; }
+
+        /// <summary>Replace this range with InsertText. For region suggestions also apply
+        /// the optional base edit on RegionEdit, using the original document coordinates.</summary>
+        public CompletionRange? Replacement { get; internal init; }
+
         internal CompletionItem(string label, CompletionItemKind kind, string detail, string insertText)
         {
             Label = label;
@@ -31,18 +49,18 @@ namespace Heddle.LanguageServices
         public string Label { get; }
         public CompletionItemKind Kind { get; }
 
-        /// <summary>CLR type, header/overload signature, prop declaration, or "varies by call site" (D13); null
+        /// <summary>CLR type, header/overload signature, prop declaration, or "varies by call site"; null
         /// for keyword items.</summary>
         public string Detail { get; }
 
-        /// <summary>Text to insert; equals <see cref="Label"/> for every kind except Prop, which inserts
-        /// "name: " with the trailing space.</summary>
+        /// <summary>Primary insertion text. Props add a colon and space when the delimiter is absent. New region fills include
+        /// both identifiers. In an existing fill, replace the name and its base with the same label.</summary>
         public string InsertText { get; }
     }
 
     /// <summary>
-    /// Completion outcome for one offset (D12/D13). Immutable; items are fully materialized — no resolve
-    /// round-trip (D7).
+    /// Completion outcome for one offset. Immutable; items are fully materialized — no resolve
+    /// round-trip.
     /// </summary>
     public sealed class CompletionResult
     {
@@ -51,13 +69,27 @@ namespace Heddle.LanguageServices
             Items = items;
         }
 
+        internal CompletionResult WithRange(CompletionRange range)
+        {
+            if (Items.Count == 0)
+                return this;
+            var items = new CompletionItem[Items.Count];
+            for (int i = 0; i < items.Length; i++)
+            {
+                var item = Items[i];
+                items[i] = new CompletionItem(item.Label, item.Kind, item.Detail, item.InsertText)
+                    { Replacement = range, RegionEdit = item.RegionEdit };
+            }
+            return new CompletionResult(items);
+        }
+
         internal static readonly CompletionResult Empty = new CompletionResult(System.Array.Empty<CompletionItem>());
 
         /// <summary>Items for the offset; empty when the detected context yields none (the no-guessing rule).</summary>
         public IReadOnlyList<CompletionItem> Items { get; }
     }
 
-    /// <summary>Hover payload (D15): markdown content plus the hovered token's span.</summary>
+    /// <summary>Hover information for a location.</summary>
     public sealed class HoverResult
     {
         internal HoverResult(string markdown, int offset, int length)
@@ -72,16 +104,18 @@ namespace Heddle.LanguageServices
         public int Length { get; }
     }
 
-    /// <summary>Go-to-definition target (D16), projected onto one LSP Location.</summary>
+    /// <summary>Go-to-definition target location.</summary>
     public sealed class DefinitionTarget
     {
-        internal DefinitionTarget(string sourcePath, int offset, int length)
+        internal DefinitionTarget(string sourcePath, int offset, int length, LineMap lines)
         {
             SourcePath = sourcePath;
             Offset = offset;
             Length = length;
+            Lines = lines;
         }
 
+        internal LineMap Lines { get; }
         public string SourcePath { get; }
         public int Offset { get; }
         public int Length { get; }

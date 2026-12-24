@@ -12,8 +12,8 @@ using Xunit;
 namespace Heddle.LanguageServices.Tests
 {
     /// <summary>
-    /// Phase 6 process/lifecycle checks: <c>--version</c> from the built server, and the CI cold-start guard
-    /// (initialize → first publishDiagnostics on the benchmark-sized home page under the automated 5 s bound).
+    /// Process/lifecycle checks: <c>--version</c> from the built server, and cold-start initialization
+    /// to first diagnostic completion within the 5-second CI bound.
     /// </summary>
     public class ServerLifecycleTests
     {
@@ -34,6 +34,46 @@ namespace Heddle.LanguageServices.Tests
             Assert.True(process.WaitForExit(15000));
             Assert.Equal(0, process.ExitCode);
             Assert.Contains(LspServer.InformationalVersion, output);
+        }
+
+        [Theory]
+        [InlineData(false, 1)]
+        [InlineData(true, 0)]
+        public async Task ServerTerminatesOnStdinClosureOrNormalExit(bool graceful, int expectedCode)
+        {
+            using var process = Process.Start(new ProcessStartInfo("dotnet", $"exec \"{ServerDll}\"")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false
+            });
+            try
+            {
+                var formatter = new SystemTextJsonFormatter();
+                Program.ConfigureFormatter(formatter);
+                using var client = new JsonRpc(new HeaderDelimitedMessageHandler(
+                    process.StandardInput.BaseStream, process.StandardOutput.BaseStream, formatter));
+                client.StartListening();
+                await client.InvokeWithParameterObjectAsync<InitializeResult>("initialize",
+                    new InitializeParams { Capabilities = JsonSerializer.Deserialize<JsonElement>("{}") })
+                    .WaitAsync(TimeSpan.FromSeconds(15));
+                if (graceful)
+                {
+                    await client.InvokeAsync<object>("shutdown").WaitAsync(TimeSpan.FromSeconds(5));
+                    await client.NotifyAsync("exit");
+                }
+                else
+                {
+                    process.StandardInput.Close();
+                }
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(expectedCode, process.ExitCode);
+            }
+            finally
+            {
+                if (!process.HasExited)
+                    process.Kill();
+            }
         }
 
         [Fact]

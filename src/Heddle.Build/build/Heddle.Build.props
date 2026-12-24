@@ -1,0 +1,22 @@
+<Project>
+
+  <!-- Defaults, stated explicitly. The normative table is Heddle.Precompiled.HeddleBuildOptions;
+       HeddleTemplateRoot's default is expressible only here. Nothing runs in the compiler: there is
+       no CompilerVisibleProperty, CompilerVisibleItemMetadata or AdditionalFiles transform — the
+       HeddleCompile task reads plain MSBuild items and properties out of process. -->
+  <PropertyGroup>
+    <HeddleOutputProfile Condition="'$(HeddleOutputProfile)' == ''">Html</HeddleOutputProfile>
+    <HeddleExpressionMode Condition="'$(HeddleExpressionMode)' == ''">Native</HeddleExpressionMode>
+    <HeddleTrimDirectiveLines Condition="'$(HeddleTrimDirectiveLines)' == ''">true</HeddleTrimDirectiveLines>
+    <HeddleMaxRecursionCount Condition="'$(HeddleMaxRecursionCount)' == ''">100</HeddleMaxRecursionCount>
+    <HeddleTemplateRoot Condition="'$(HeddleTemplateRoot)' == ''">$(MSBuildProjectDirectory)</HeddleTemplateRoot>
+  </PropertyGroup>
+
+  <!-- NuGet imports props before project items, so Update and Remove see these defaults.
+       MSBuild evaluates items after all properties, including a project-level opt-out.
+       The extension here is the XML twin of TemplateKey.TemplateExtension. -->
+  <ItemGroup Condition="'$(EnableDefaultHeddleTemplates)' != 'false'">
+    <HeddleTemplate Include="**\*.heddle" Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);bin\**;obj\**" />
+  </ItemGroup>
+
+</Project>

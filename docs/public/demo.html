@@ -285,8 +285,9 @@
           picker.disabled = false;
           picker.addEventListener("change", function () { selectModel(picker.value, true); });
 
-          // Load the default model's starter template so typed features have real content.
-          selectModel(typed.modelId, false);
+          // The syntax editor is interactive throughout worker startup.
+          picker.value = typed.modelId;
+          if (editor.getValue() === FALLBACK_SAMPLE) selectModel(typed.modelId, false);
 
           attachCompleter();
           attachHover();
@@ -299,6 +300,7 @@
         var m = typed.models[id];
         if (!m) return;
         typed.modelId = id;
+        invalidateAnalysis();
         if (m.starterTemplate) {
           if (!confirmReplace || window.confirm("Replace the editor contents with the " + (m.displayName || id) + " starter template?")) {
             editor.setValue(m.starterTemplate, -1);
@@ -314,11 +316,28 @@
         var demoCompleter = {
           getCompletions: function (ed, session, pos, prefix, callback) {
             var offset = offsetAt(pos);
-            ensureFreshAnalysis().then(function () { return callWorker("complete", { path: "demo.heddle", offset: offset }); })
+            var revision = typed.version;
+            requestAt("complete", offset)
               .then(function (res) {
+                if (!res) { callback(null, []); return; }
                 var items = (res.items || []).map(function (it) {
-                  return { caption: it.label, value: it.insertText || it.label, meta: it.detail || it.kind,
-                           docText: (it.detail ? it.detail + "\n" : "") + it.label };
+                  var entry = { caption: it.label, value: it.insertText || it.label, meta: it.detail || it.kind,
+                                docText: (it.detail ? it.detail + "\n" : "") + it.label };
+                  if (it.replaceStart != null) {
+                    // Edit the later identifier first so both ranges use the same snapshot.
+                    entry.completer = { insertMatch: function (target) {
+                      if (revision !== typed.version || target.session !== session) return;
+                      function replace(start, length, value) {
+                        var range = ace.require("ace/range").Range.fromPoints(positionAt(start), positionAt(start + length));
+                        return session.replace(range, value);
+                      }
+                      if (it.baseStart != null) replace(it.baseStart, it.baseLength, it.label);
+                      var end = replace(it.replaceStart, it.replaceLength, entry.value);
+                      target.moveCursorToPosition(end);
+                      target.clearSelection();
+                    } };
+                  }
+                  return entry;
                 });
                 callback(null, items);
               })
@@ -340,7 +359,7 @@
         hoverTooltip.setDataProvider(function (e, ed) {
           var pos = ed.renderer.screenToTextCoordinates(e.clientX, e.clientY);
           var offset = offsetAt(pos);
-          callWorker("hover", { path: "demo.heddle", offset: offset }).then(function (res) {
+          requestAt("hover", offset).then(function (res) {
             if (!res || !res.markdown) return;
             var node = document.createElement("div");
             node.style.padding = "4px 8px";
@@ -353,35 +372,55 @@
       }
 
       // ---- Analyze + render loop: one 300ms debounce, render on clean -------------------------------------
-      var analyzeTimer = null, analyzeInFlight = null, lastAnalyzedText = null;
-      editor.session.on("change", function () { if (typed.active) scheduleAnalyze(); });
+      var analyzeTimer = null, analysis = null;
+      editor.session.on("change", function () {
+        if (!typed.active) return;
+        invalidateAnalysis();
+        scheduleAnalyze();
+      });
+
+      function invalidateAnalysis() {
+        // Undo can restore the same text while the worker still holds a later edit.
+        // Each buffer revision needs its own analysis, including a return to older text.
+        ++typed.version;
+        analysis = null;
+        setRenderNote("");
+      }
 
       function scheduleAnalyze() {
         if (!typed.active) return;
         clearTimeout(analyzeTimer);
-        analyzeTimer = setTimeout(runAnalyze, 300);
+        analyzeTimer = setTimeout(ensureFreshAnalysis, 300);
+      }
+
+      async function requestAt(command, offset) {
+        var version = typed.version;
+        if (!await ensureFreshAnalysis() || version !== typed.version) return null;
+        var result = await callWorker(command, { path: "demo.heddle", offset: offset });
+        return version === typed.version ? result : null;
       }
 
       function ensureFreshAnalysis() {
-        // The page owns freshness: re-analyze if the buffer changed since the last completed analysis.
-        if (lastAnalyzedText === editor.getValue()) return Promise.resolve();
-        return runAnalyze();
-      }
-
-      function runAnalyze() {
-        if (!typed.active) return Promise.resolve();
+        if (!typed.active) return Promise.resolve(false);
+        if (analysis) return analysis;
         var text = editor.getValue();
-        var version = ++typed.version;
-        analyzeInFlight = callWorker("analyze", { path: "demo.heddle", text: text, version: version })
+        var version = typed.version;
+        analysis = callWorker("analyze", { path: "demo.heddle", text: text, version: version })
           .then(function (res) {
-            if (version !== typed.version) return;          // stale response, a newer analyze superseded it
-            lastAnalyzedText = text;
+            if (version !== typed.version) return false;
             publishDiagnostics(res.diagnostics || [], text);
-            var hasError = (res.diagnostics || []).some(function (d) { return d.severity === "error"; });
-            if (!hasError) runRender(); else showCsharpDeclineIfAny(res.diagnostics || []);
+            var error = (res.diagnostics || []).find(function (d) { return d.severity === "error"; });
+            if (!error) runRender(version);
+            else if (error.id === "HED1003" || error.id === "HED9001")
+              setRenderNote("The C# tier is unavailable in this browser demo. (" + error.id + ")");
+            else setRenderNote((error.id ? "[" + error.id + "] " : "") + error.message);
+            return true;
           })
-          .catch(function () {});
-        return analyzeInFlight;
+          .catch(function () {
+            if (version === typed.version) analysis = null;
+            return false;
+          });
+        return analysis;
       }
 
       function publishDiagnostics(diags, analyzedText) {
@@ -396,21 +435,19 @@
         publishMerged();
       }
 
-      function runRender() {
+      function runRender(version) {
         setRenderNote("");
         callWorker("render", { path: "demo.heddle", modelId: typed.modelId }).then(function (res) {
+          if (version !== typed.version) return;
           if (res && typeof res.html === "string") {
             document.getElementById("render-frame").srcdoc = res.html;
             if (typed.active) setLayer("render");
           } else if (res && res.error) {
             setRenderNote(res.error);
           }
-        }).catch(function (err) { setRenderNote(String(err && err.message || err)); });
-      }
-
-      function showCsharpDeclineIfAny(diags) {
-        var csharp = diags.find(function (d) { return d.id && /^HED1/.test(d.id); });
-        if (csharp) setRenderNote("The C# tier is not available in the browser demo — this is the sandbox working. (" + csharp.id + ")");
+        }).catch(function (err) {
+          if (version === typed.version) setRenderNote(String(err && err.message || err));
+        });
       }
 
       function setRenderNote(text) {

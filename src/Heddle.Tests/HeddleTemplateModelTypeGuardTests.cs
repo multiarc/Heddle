@@ -8,26 +8,74 @@ using Xunit;
 namespace Heddle.Tests
 {
     /// <summary>
-    /// Phase 4 WI3 — the opt-in Release model-type guard (<see cref="TemplateOptions.ValidateModelType"/>,
-    /// P4-Q2): opted in, a wrong-typed model throws the same "Type mismatch. Need X but got Y"
-    /// <see cref="TemplateProcessingException"/> the <c>DEBUG</c> guard has always thrown; off (the default),
-    /// Release behavior is unchanged; <c>DEBUG</c> always validates regardless of the flag; the precompiled
-    /// adapter is skipped in both configurations (the documented known limit).
+    /// The model-type guard. A wrong-typed model is refused with "Type mismatch. Need X but got Y"
+    /// in every configuration — without it the value reaches the compiled accessor's cast and escapes as a
+    /// raw <see cref="InvalidCastException"/>, which is not the shape any other render fault has.
+    /// Untyped precompiled adapters accept any model. Typed entries check the manifest model.
     /// </summary>
     public class HeddleTemplateModelTypeGuardTests
     {
         public class Flag { public bool A { get; set; } }
 
+        [Fact]
+        public void RecompilingByTypeRetainsTheCallersEffectiveProfile()
+        {
+            var options = new TemplateOptions { OutputProfile = OutputProfile.Text };
+            var context = new CompileContext(options, typeof(string)) { OutputProfile = OutputProfile.Html };
+            using var template = new HeddleTemplate("@(this)", context);
+            Assert.Equal("&lt;", template.Generate("<"));
+            Assert.True(template.Recompile(typeof(string)).Success);
+            Assert.Equal("&lt;", template.Generate("<"));
+        }
+
+        [Fact]
+        public void InlineCompilePublishesSuccessAndFailure()
+        {
+            using var template = new HeddleTemplate();
+            var failure = template.Compile("@(Missing)", typeof(Flag));
+            Assert.False(failure.Success);
+            Assert.Same(failure, template.CompileResult);
+            Assert.Throws<TemplateCompileException>(() => template.Generate(new Flag()));
+            var success = template.Compile("ok");
+            Assert.True(success.Success);
+            Assert.Same(success, template.CompileResult);
+        }
+
+        [Fact]
+        public void TypeOnlyRecompileRetainsBoundEncoderAfterOptionsReuse()
+        {
+            var options = new TemplateOptions { Encoder = System.Text.Encodings.Web.UrlEncoder.Default };
+            using var template = new HeddleTemplate("@(this)", new CompileContext(options, typeof(string)));
+            options.Encoder = null;
+            Assert.True(template.Recompile(typeof(string)).Success);
+            Assert.Equal("%3Cx%3E", template.Generate("<x>"));
+        }
+
+        [Fact]
+        public void TypeOnlyRecompilePreservesOriginalSourceAndOptions()
+        {
+            var options = new TemplateOptions { OutputProfile = OutputProfile.Text,
+                RenderBudget = new RenderBudget { MaxOutputChars = 3 } };
+            using var template = new HeddleTemplate("@* comment *@\n@(this)", new CompileContext(options, typeof(string)));
+            Assert.Equal("<x>", template.Generate("<x>"));
+            options.RenderBudget.MaxOutputChars = 100;
+            options.OutputProfile = OutputProfile.Html;
+            Assert.True(template.Recompile(typeof(string)).Success);
+            Assert.Equal("<x>", template.Generate("<x>"));
+            Assert.Throws<TemplateRenderBudgetException>(() => template.Generate("four"));
+        }
+
         /// <summary>
-        /// Opt-in on: a wrong-typed model throws the DEBUG-shaped mismatch exception in every configuration,
-        /// and a correctly-typed model still renders.
+        /// A wrong-typed model throws the mismatch exception in every configuration, naming both the type the
+        /// template was compiled against and the one it was handed; a correctly-typed model still renders. The
+        /// check is unconditional — it is what keeps the fault Heddle-shaped on the path that has no guard to
+        /// fall back on.
         /// </summary>
         [Fact]
-        public void OptInValidateModelTypeThrowsOnMismatch()
+        public void AWrongTypedModelThrowsOnMismatch()
         {
             HeddleTemplate.Configure(typeof(HeddleTemplateModelTypeGuardTests).GetTypeInfo().Assembly);
-            using var template = new HeddleTemplate("STATIC",
-                new CompileContext(new TemplateOptions { ValidateModelType = true }, typeof(Flag)));
+            using var template = new HeddleTemplate("STATIC", new CompileContext(typeof(Flag)));
             Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
 
             var exception = Assert.Throws<TemplateProcessingException>(() => template.Generate(new object()));
@@ -38,53 +86,14 @@ namespace Heddle.Tests
             Assert.Equal("STATIC", template.Generate(new Flag()));
         }
 
-#if !DEBUG
         /// <summary>
-        /// Opt-in off (the default) in Release: wrong-typed data is not validated — today's Release behavior,
-        /// byte-identical (the template renders its static body).
+        /// A precompiled-adapter template binds a strategy directly, so there is no compile-time model type to
+        /// check a model against. It is skipped rather than guessed at.
         /// </summary>
         [Fact]
-        public void MismatchWithoutOptInIsNotValidatedInRelease()
-        {
-            HeddleTemplate.Configure(typeof(HeddleTemplateModelTypeGuardTests).GetTypeInfo().Assembly);
-            using var template = new HeddleTemplate("STATIC", new CompileContext(typeof(Flag)));
-            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
-
-            Assert.Equal("STATIC", template.Generate(new object()));
-        }
-#endif
-
-#if DEBUG
-        /// <summary>
-        /// The preserved historical behavior: in DEBUG the guard fires unconditionally, even with the
-        /// opt-in left off.
-        /// </summary>
-        [Fact]
-        public void DebugGuardFiresRegardlessOfOptIn()
-        {
-            HeddleTemplate.Configure(typeof(HeddleTemplateModelTypeGuardTests).GetTypeInfo().Assembly);
-            using var template = new HeddleTemplate("STATIC",
-                new CompileContext(new TemplateOptions { ValidateModelType = false }, typeof(Flag)));
-            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
-
-            var exception = Assert.Throws<TemplateProcessingException>(() => template.Generate(new object()));
-            Assert.StartsWith("Type mismatch. Need ", exception.Message);
-        }
-#endif
-
-        /// <summary>
-        /// The documented known limit: a precompiled-adapter template (no compile-time model type to check
-        /// against) is never validated, even with the opt-in requested — mirroring the DEBUG guard's skip.
-        /// </summary>
-        [Fact]
-        public void PrecompiledPathIsNotValidatedEvenWhenOptedIn()
+        public void PrecompiledPathHasNoModelTypeToValidateAgainst()
         {
             using var template = new HeddleTemplate(new StaticStrategy("P"));   // the internal precompiled-adapter ctor (IVT)
-            // Force the opt-in on the resolved field: even then, the precompiled path skips the guard.
-            var field = typeof(HeddleTemplate).GetField("_validateModelType",
-                BindingFlags.NonPublic | BindingFlags.Instance);
-            Assert.NotNull(field);
-            field.SetValue(template, true);
 
             Assert.Equal("P", template.Generate(new object()));
         }

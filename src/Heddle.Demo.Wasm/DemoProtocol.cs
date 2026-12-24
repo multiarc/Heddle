@@ -2,7 +2,7 @@ using System.Collections.Generic;
 
 namespace Heddle.Demo.Wasm
 {
-    // The facade-shaped worker protocol DTOs (phase 9 D6 / wasm-demo.md). Absolute UTF-16 offsets, facade
+    // The facade-shaped worker protocol DTOs. Absolute UTF-16 offsets, facade
     // vocabulary — no LSP Position/Range. Serialized by the source-generated DemoJsonContext (camelCase, nulls
     // omitted). These are the .NET mirror of the TypeScript shapes the page and worker use.
 
@@ -41,6 +41,10 @@ namespace Heddle.Demo.Wasm
         public string Kind { get; set; }
         public string Detail { get; set; }
         public string InsertText { get; set; }
+        public int? ReplaceStart { get; set; }
+        public int? ReplaceLength { get; set; }
+        public int? BaseStart { get; set; }
+        public int? BaseLength { get; set; }
     }
 
     public sealed class CompleteResult

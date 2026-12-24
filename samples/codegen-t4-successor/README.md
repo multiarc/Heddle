@@ -1,8 +1,8 @@
 # codegen-t4-successor
 
-**Shows:** Heddle as a build-time code/text generator — a T4 successor. `templates/report.heddle` is compiled at
-**build time** by `Heddle.Generator` into a typed entry point; the program calls it with zero runtime parse or
-compile. **Source of record:** [Pre-compilation](../../docs/precompilation.md) (phase 9 D13 row 8).
+This sample uses Heddle as a T4-style code generator. `Heddle.Build` compiles
+`templates/report.heddle` into a typed entry point at build time. The program calls it
+to render the report. See [Build-Time Pre-compilation](../../docs/precompilation.md).
 
 ## Run it
 
@@ -10,18 +10,20 @@ compile. **Source of record:** [Pre-compilation](../../docs/precompilation.md) (
 dotnet run --project samples/codegen-t4-successor
 ```
 
-`Heddle.Generator` is referenced as an **analyzer** (`ReferenceOutputAssembly="false"`) — a build-time-only tool.
-It turns the template into `Heddle.Generated.Templates_Report` (emitted under `generated/` via
-`EmitCompilerGeneratedFiles`), which `Program.cs` invokes to render the report.
+The host writes `Heddle.CompiledForm.g.cs` and `Heddle.CompiledForm.bin` under
+`obj/<Configuration>/net10.0/heddle/` in this sample. The project embeds the binary.
+`Program.cs` calls `Heddle.Generated.Templates_Report.Generate` and checks that no
+`Heddle.Build*.dll` ships alongside the application. Rendering uses `Heddle.dll` at runtime.
 
-The program also runs a **structural dependency check**: `Heddle.Generator.dll` (the code generator) must not be
-present in the runtime output — it is a build-time dependency only.
+The project file supplies two examples of `HeddleTemplate` metadata.
 
-> Reconciliation of the roadmap's "no runtime engine dependency" claim: the phase 7 generator emits *precompiled
-> render strategies* that call `Heddle.Precompiled.PrecompiledRuntime`, so the render **runtime** (`Heddle.dll`) is
-> intentionally linked — precompilation moves the *parse/compile* to build time, not the render. What the sample
-> asserts structurally is the honest, meaningful property: the **code generator** (`Heddle.Generator`) is never a
-> runtime dependency. (Recorded in the amendments ledger.)
+- `templates/report.heddle` has no `@model` directive. Its item declares
+  `ModelType="Heddle.Samples.Codegen.BuildInfo"`, so the generated method takes a `BuildInfo`.
+- `templates/_banner.heddle` uses `Precompile="false"`. Its raw text remains in the binary
+  for imports, with no generated entry point or callable runtime registry entry.
+  `Name="Banner"` gives the file an additional build-time import name. Both
+  `@<<{{Banner}}` and `@<<{{templates/_banner.heddle}}` resolve. Importing by key emits
+  `HED7028`. If the alias is removed, the sample's `@<<{{Banner}}` fails with `HED4009`.
 
 ## Capture mode (what CI runs)
 
@@ -31,9 +33,11 @@ bash samples/tools/compare-golden.sh samples/codegen-t4-successor
 ```
 
 Writes `codegen-output.txt` (the rendered report), `dependency-report.txt` (the structural check result), and
-`generated/Templates_Report.g.cs` (the emitted entry-point source, with non-deterministic manifest hashes stripped).
+`generated-source.cs.txt` (the emitted entry-point source, with the engine version and content digests masked).
+Capture reads the intermediate source path recorded by the current build, so a Debug build can coexist
+with the Release comparison.
 
 ## What the golden pins
 
-The rendered output, the dependency report, and the shape of the generated source — generator-output changes are
-reviewed diffs, exactly like the phase 7 snapshot suite.
+The rendered output, the dependency report, and the shape of the generated source — build-output changes are
+reviewed diffs.

@@ -5,18 +5,22 @@ using Heddle.Runtime;
 namespace Heddle.LanguageServices
 {
     /// <summary>
-    /// Read-only view over the compiler's retained scope map (phase 6 D2).
+    /// Read-only view over the compiler's retained scope map.
     /// <see cref="GetModelTypesAt"/> returns all model types recorded for the innermost body span containing the
-    /// offset — one entry per compiled call site (D13).
+    /// offset — one entry per compiled call site — and, for an offset at the top level of the document, the
+    /// document's own model type: the document is a scope too, the one no call body encloses.
     /// </summary>
     public sealed class ScopeMapView
     {
         private readonly IReadOnlyList<ScopeMapEntry> _entries;
 
-        internal ScopeMapView(ScopeMap map, ExType rootType = null)
+        private readonly IReadOnlyList<KeyValuePair<int, int>> _bodies;
+
+        internal ScopeMapView(ScopeMap map, ExType rootType = null,
+            IReadOnlyList<KeyValuePair<int, int>> bodies = null)
         {
-            // The root type after compile (post-@model) overrides the first-recorded entry, whose model was the
-            // pre-directive document scope.
+            _bodies = bodies;
+            // Post-@model root type overrides the first-recorded entry.
             RootType = rootType ?? map?.RootType;
             _entries = map?.Entries ?? (IReadOnlyList<ScopeMapEntry>)System.Array.Empty<ScopeMapEntry>();
         }
@@ -26,12 +30,11 @@ namespace Heddle.LanguageServices
 
         /// <summary>
         /// All model types recorded for the innermost body span containing <paramref name="offset"/> — one per
-        /// compiled call site (the artificial-type set of D13). Empty when the offset is in no recorded body.
+        /// compiled call site. Empty when the offset is in no recorded body.
         /// </summary>
         public IReadOnlyList<ExType> GetModelTypesAt(int offset)
         {
-            // The innermost containing span is the shortest span that contains the offset. Multiple entries may
-            // share that exact span (one per call site) — return every model type recorded for it.
+            // Find the innermost (shortest) span containing the offset, return all model types recorded for it.
             int bestLength = int.MaxValue;
             int bestOffset = -1;
             foreach (var entry in _entries)
@@ -45,8 +48,26 @@ namespace Heddle.LanguageServices
                 }
             }
 
-            if (bestOffset < 0)
-                return System.Array.Empty<ExType>();
+            // A syntactic body with no compiled call site is a scope boundary
+            // even when a wider body has a model. Its opening delimiter precedes
+            // the start of any entry that actually belongs to that body.
+            if (_bodies != null)
+                foreach (var body in _bodies)
+                    if (body.Key >= bestOffset && offset > body.Key && offset <= body.Value)
+                        return System.Array.Empty<ExType>();
+
+            // The document's own span is recorded when its compile starts — before any @model directive has
+            // typed it — so the type on that entry is not the document's model; RootType is. And only the
+            // document level is the document's scope: a body the compiler recorded nothing for (an abstract
+            // definition nobody calls) has a model of its own that is simply not known.
+            bool documentSpan = bestOffset < 0 ||
+                (_entries.Count != 0 && bestOffset == _entries[0].Offset && bestLength == _entries[0].Length);
+            if (documentSpan)
+            {
+                return RootType != null && _bodies != null
+                    ? new[] { RootType }
+                    : System.Array.Empty<ExType>();
+            }
 
             var result = new List<ExType>();
             foreach (var entry in _entries)

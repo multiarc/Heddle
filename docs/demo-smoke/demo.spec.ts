@@ -42,6 +42,25 @@ test.describe('Heddle demo', () => {
     expect(pageErrors, 'no uncaught page errors in fallback mode').toEqual([]);
   });
 
+  test('S1b edits made during worker startup survive and render', async ({ page }) => {
+    let resume!: () => void;
+    const paused = new Promise<void>((resolve) => { resume = resolve; });
+    await page.route('**/demo/heddle-demo-worker.js', async (route) => {
+      await paused;
+      await route.continue();
+    });
+    await page.goto(DEMO);
+    await expect(page.locator('#status-pill')).toHaveText('Syntax');
+    await page.locator('#editor').click();
+    await page.keyboard.press('Control+A');
+    await page.keyboard.type('Edited while loading');
+    resume();
+    await waitForLayer(page, 'Typed + Render');
+    expect(await page.evaluate(() => (window as any).ace.edit('editor').getValue()))
+      .toBe('Edited while loading');
+    await expect(page.frameLocator('#render-frame').locator('body')).toContainText('Edited while loading');
+  });
+
   test('S2 typed diagnostics: a member typo carries a HED code', async ({ page }) => {
     await page.goto(DEMO);
     await waitForLayer(page, 'Typed');
@@ -105,6 +124,61 @@ test.describe('Heddle demo', () => {
     await expect(popup).toContainText('Comments');
   });
 
+  test('completion reanalyzes restored text while a different model is in flight', async ({ page }) => {
+    await page.goto(DEMO);
+    await waitForLayer(page, 'Typed + Render');
+    const labels = await page.evaluate(async () => {
+      const ed = (window as any).ace.edit('editor');
+      const original = '@using(){{Heddle.Demo.Models}}\n@model(){{Blog}}\n@list(Articles){{ @( }}';
+      const changed = '@using(){{Heddle.Demo.Models}}\n@model(){{Blog}}\n@(';
+      const complete = () => new Promise<string[]>(resolve => {
+        ed.completers[0].getCompletions(ed, ed.session, { row: 2, column: 20 }, '',
+          (_error: unknown, items: { caption: string }[]) => resolve(items.map(item => item.caption)));
+      });
+      ed.setValue(original, -1);
+      await complete();
+      // The worker has the second request. Restore the first buffer before the
+      // second reply can arrive and ask for completion before the debounce.
+      const nativePost = Worker.prototype.postMessage;
+      return new Promise<string[]>(resolve => {
+        Worker.prototype.postMessage = function (message, ...args: any[]) {
+          Reflect.apply(nativePost, this, [message, ...args]);
+          if (message?.cmd === 'analyze' && message.text === changed) {
+            Worker.prototype.postMessage = nativePost;
+            ed.setValue(original, -1);
+            resolve(complete());
+          }
+        };
+        ed.setValue(changed, -1);
+      });
+    });
+    expect(labels).toContain('Author');
+    expect(labels).toContain('Comments');
+  });
+
+  test('accepting a region completion updates both identifiers without duplicating the base', async ({ page }) => {
+    await page.goto(DEMO);
+    await waitForLayer(page, 'Typed + Render');
+    const template = '@%<panel>{{@%<:head>{{H}}<:foot>{{F}}%@@head()}} :: object%@' +
+      '@panel(){{@%<head:head>{{Y}}%@}}';
+    await page.evaluate(source => {
+      const ed = (window as any).ace.edit('editor');
+      ed.setValue(source, -1);
+      ed.moveCursorTo(0, source.indexOf('head:head'));
+      ed.focus();
+    }, template);
+    await page.keyboard.press('Control+Space');
+    const popup = page.locator('.ace_autocomplete');
+    await expect(popup).toContainText('foot');
+    const selected = popup.getByRole('option', { selected: true });
+    if (await selected.getAttribute('aria-label') !== 'foot')
+      await page.keyboard.press('ArrowDown');
+    await expect(selected).toHaveAttribute('aria-label', 'foot');
+    await page.keyboard.press('Enter');
+    await expect.poll(() => page.evaluate(() => (window as any).ace.edit('editor').getValue()))
+      .toBe(template.replace('head:head', 'foot:foot'));
+  });
+
   test('S4 render round-trip: the blog starter renders the pinned fragment', async ({ page }) => {
     await page.goto(DEMO);
     await waitForLayer(page, 'Typed + Render');
@@ -127,6 +201,21 @@ test.describe('Heddle demo', () => {
     await page.keyboard.type('@using(){{Heddle.Demo.Models}}\n@model(){{Blog}}\n@(Title.ToUpper())\n');
 
     await expect(page.locator('.ace_gutter-cell.ace_error')).toHaveCount(1, { timeout: 30_000 });
+    const note = page.locator('#render-note');
+    await expect(note).toContainText('C# tier');
+    await expect(note).toContainText('HED1003');
+
+    const replace = (text: string) => page.evaluate(value => {
+      (window as any).ace.edit('editor').setValue(value, -1);
+    }, text);
+    await replace('@(1/0)');
+    await expect(note).toContainText('HED1018');
+    await expect(note).not.toContainText('C# tier');
+    await replace('@using(){{Heddle.Demo.Models}}\n@model(){{Blog}}\n@(Titlle)\n');
+    await expect(note).toContainText('HED0001');
+    await expect(note).not.toContainText('C# tier');
+    await replace('corrected');
+    await expect(note).toBeHidden();
     expect(pageErrors, 'no uncaught page errors when a construct is declined').toEqual([]);
   });
 });

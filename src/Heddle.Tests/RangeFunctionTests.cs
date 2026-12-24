@@ -10,10 +10,10 @@ using Xunit;
 namespace Heddle.Tests
 {
     /// <summary>
-    /// The <c>range</c> step-validation split (phase 4 D2/D3): a statically-visible non-positive literal step
-    /// is a positioned HED4001 compile error (literal and sign-prefixed literal); a model-driven non-positive
-    /// step throws <see cref="TemplateProcessingException"/> at render with the same message; a host-replaced
-    /// <c>range</c> governs its own step rules and never triggers the built-in static check (R04).
+    /// The <c>range</c> step-validation: a statically-visible non-positive literal step is a positioned HED4001
+    /// compile error (literal and sign-prefixed literal); a model-driven non-positive step throws
+    /// <see cref="TemplateProcessingException"/> at render with the same message; a host-replaced <c>range</c>
+    /// governs its own step rules and never triggers the built-in static check (R04).
     /// </summary>
     public class RangeFunctionTests
     {
@@ -30,6 +30,35 @@ namespace Heddle.Tests
             HeddleTemplate.Configure(typeof(RangeFunctionTests).GetTypeInfo().Assembly);
             var t = new HeddleTemplate(template, new CompileContext(options ?? new TemplateOptions(), modelType));
             return t.CompileResult;
+        }
+
+        [Fact]
+        public void StepBeyondIntMaxValueEndsTheLoopOnBothPaths()
+        {
+            HeddleTemplate.Configure(typeof(RangeFunctionTests).Assembly);
+            const string loop = "@for(range(2147483646,2147483647,2)){{@out()}}";
+            var options = new TemplateOptions
+            {
+                RenderBudget = new RenderBudget { MaxOutputChars = 32, MaxRenderTime = TimeSpan.FromSeconds(1) }
+            };
+            const string frame = "@% <box>{{@out()}} :: object %@\n";
+            using var template = new HeddleTemplate(frame + loop + "|@box(this){{" + loop + "}}",
+                new CompileContext(options, typeof(object)));
+            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+            Assert.Equal("2147483646|2147483646", template.Generate(null).Trim());
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(-1)]
+        public void NonAdvancingHostRangeCannotLoopForever(int step)
+        {
+            HeddleTemplate.Configure(typeof(RangeFunctionTests).Assembly);
+            var options = new TemplateOptions { RenderBudget = new RenderBudget { MaxOutputChars = 8 } };
+            using var template = new HeddleTemplate("@for(this){{x}}",
+                new CompileContext(options, typeof(Heddle.Models.Range)));
+            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+            Assert.Throws<TemplateProcessingException>(() => template.Generate(new Heddle.Models.Range(0, 3, step)));
         }
 
         [Fact] // R01

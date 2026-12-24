@@ -1,16 +1,12 @@
 using System;
 using System.Globalization;
 using Heddle.Data;
+using Heddle.Runtime;
 
 namespace Heddle.Runtime.Expressions
 {
-    /// <summary>
-    /// The single implementation of the D10 rule-4 conversion set (identity; implicit numeric widening;
-    /// <c>T</c>→<c>T?</c> lifting; reference assignability; boxing to <see cref="object"/>; the <c>null</c>
-    /// literal). Used verbatim for prop defaults (HED5009), named-argument type checks (HED5003), and — with
-    /// <paramref name="allowBoxToObject"/> = false — slot-value checks (HED5014). Keeps prop-narrowing and
-    /// model-narrowing from drifting by reusing <see cref="NumericPromotion"/> and reflection assignability.
-    /// </summary>
+    /// <summary>Converts props via identity, numeric widening, nullable lifting, reference assignability, boxing, and null-literal rules.
+    /// Used for defaults (HED5009), named-argument checks (HED5003), and slot-value checks with <paramref name="allowBoxToObject"/> = false.</summary>
     internal static class PropConversion
     {
         /// <summary>Static-type check: can <paramref name="source"/> convert to <paramref name="target"/>?</summary>
@@ -18,6 +14,8 @@ namespace Heddle.Runtime.Expressions
         {
             if (source == null || target == null || source.IsDynamic || target.IsDynamic)
                 return false;
+            if (DeferredResult.IsDeferred(source) || DeferredResult.IsDeferred(target))
+                return true;
             return CanConvertTypes(source.Type, target.Type, allowBoxToObject);
         }
 
@@ -26,28 +24,28 @@ namespace Heddle.Runtime.Expressions
             if (s == null || t == null)
                 return false;
             if (s == t)
-                return true;                                   // identity
+                return true;
 
             if (allowBoxToObject && t == typeof(object) && s.IsValueType)
-                return true;                                   // boxing to object
+                return true;
 
             if (NumericPromotion.IsImplicitNumeric(s, t))
-                return true;                                   // implicit numeric widening
+                return true;
 
             var tUnder = Nullable.GetUnderlyingType(t);
-            if (tUnder != null)                                // target is Nullable<W>
+            if (tUnder != null)
             {
                 if (s == tUnder)
-                    return true;                               // identity-lift
+                    return true;
                 if (s.IsValueType && NumericPromotion.IsImplicitNumeric(s, tUnder))
-                    return true;                               // widen-then-lift
+                    return true;
                 var sUnder = Nullable.GetUnderlyingType(s);
                 if (sUnder != null && (sUnder == tUnder || NumericPromotion.IsImplicitNumeric(sUnder, tUnder)))
-                    return true;                               // Nullable<S> -> Nullable<W>
+                    return true;
             }
 
             if (!s.IsValueType && t.IsAssignableFrom(s))
-                return true;                                   // reference assignability (never value types)
+                return true;                                   // Reference types only (value types handled above).
 
             return false;
         }
@@ -79,6 +77,25 @@ namespace Heddle.Runtime.Expressions
             return true;
         }
 
+        /// <summary>Bind once for props and slots. A null converter means that the boxed value already fits.</summary>
+        internal static Func<object, object> BuildNumericConvert(Type source, Type target)
+        {
+            var sourceUnderlying = Nullable.GetUnderlyingType(source) ?? source;
+            var targetUnderlying = Nullable.GetUnderlyingType(target) ?? target;
+            if (sourceUnderlying != targetUnderlying && NumericPromotion.IsImplicitNumeric(sourceUnderlying, targetUnderlying))
+                return raw => raw == null ? null : Widen(raw, targetUnderlying);
+            return null;
+        }
+
+        private static object Widen(object value, Type target)
+        {
+            // IConvertible on Char rejects Single, Double and Decimal. Its UTF-16 code unit can
+            // widen to every numeric target that the language accepts for Char.
+            if (value is char c)
+                value = (ushort)c;
+            return Convert.ChangeType(value, target, CultureInfo.InvariantCulture);
+        }
+
         /// <summary>
         /// Performs the runtime value conversion for an already-validated conversion: numeric widenings change
         /// the boxed value's type (to the target's underlying), everything else passes through unchanged (a
@@ -93,7 +110,7 @@ namespace Heddle.Runtime.Expressions
             if (sourceUnderlying != targetUnderlying &&
                 NumericPromotion.IsImplicitNumeric(sourceUnderlying, targetUnderlying))
             {
-                return Convert.ChangeType(value, targetUnderlying, CultureInfo.InvariantCulture);
+                return Widen(value, targetUnderlying);
             }
 
             return value;

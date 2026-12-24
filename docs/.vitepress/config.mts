@@ -1,6 +1,6 @@
 import { defineConfig } from 'vitepress'
 import { withMermaid } from 'vitepress-plugin-mermaid'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 // Bundled grammars the Heddle grammar embeds. `@shikijs/langs/html` also carries its
 // own javascript + css dependencies.
@@ -22,6 +22,19 @@ const heddleGrammar = JSON.parse(
 
 const REPO_BLOB = 'https://github.com/multiarc/Heddle/blob/main/'
 
+// Mermaid 11 bundles all the newer diagram grammars in one parser module. State
+// diagrams have their own parser. Only prune loaders when every page is unambiguous.
+// Includes, directives, comments before the diagram type and other diagrams keep
+// Mermaid's full loader set, so authors can use them without editing this config.
+function usesOnlyStateDiagrams(file: string) {
+  if (!existsSync(file)) return false
+  const source = readFileSync(file, 'utf8')
+  const rest = source.replace(/^(?:`{3,}|~{3,})[ \t]*mermaid[ \t]*\r?\nstateDiagram(?:-v2)?[ \t]*$/gm, '')
+  return !/mermaid|<!--\s*@include|^\s*<<</im.test(rest)
+}
+
+let stateDiagramsOnly = false
+
 export default withMermaid(
   defineConfig({
     title: 'Heddle',
@@ -36,7 +49,39 @@ export default withMermaid(
     // facadeModuleId keeps the lowercase form. The mismatch makes pageChunk undefined and
     // the build crashes with "Cannot read properties of undefined (reading 'imports')".
     // preserveSymlinks skips that realpathSync call, so both stay consistently cased.
-    vite: { resolve: { preserveSymlinks: true } },
+    vite: {
+      resolve: { preserveSymlinks: true },
+      plugins: [{
+        name: 'heddle-mermaid',
+        apply: 'build',
+        buildStart({ input }) {
+          const pages = Object.values(input).filter(id => id.endsWith('.md'))
+          stateDiagramsOnly = pages.length > 0 && pages.every(usesOnlyStateDiagrams)
+        },
+        resolveDynamicImport(id, importer) {
+          if (!stateDiagramsOnly || !importer.endsWith('/mermaid/dist/mermaid.core.mjs')) return
+          if (typeof id !== 'string' || !id.startsWith('./chunks/mermaid.core/')) return
+          // Keep the full set if an upgrade changes the state loader naming scheme.
+          if (!this.getModuleInfo(importer)?.code?.includes('/stateDiagram-v2-')) return
+          if (!id.includes('/stateDiagram-')) return '\0unused-mermaid-diagram'
+        },
+        load(id) {
+          if (id === '\0unused-mermaid-diagram') return 'throw Error("Unsupported Mermaid diagram")'
+        },
+        outputOptions(options) {
+          // Split the shared rendering dependencies while keeping VitePress's
+          // framework and theme chunk assignments.
+          const fallback = options.manualChunks
+          if (typeof fallback !== 'function') return
+          options.manualChunks = (id, context) => {
+            if (id.includes('/node_modules/cytoscape/')) return 'cytoscape'
+            if (/\/node_modules\/(d3-[^/]+|dompurify|marked|roughjs|es-toolkit|khroma|stylis|@iconify|dagre-d3-es|dayjs|@braintree)\//.test(id))
+              return 'diagram-utils'
+            return fallback(id, context)
+          }
+        }
+      }]
+    },
 
     // Serve docs/README.md as the site home (/) without renaming the file, so the
     // existing README stays the single source and links to it still resolve.

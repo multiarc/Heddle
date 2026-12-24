@@ -5,7 +5,7 @@ using Xunit;
 namespace Heddle.Tool.Tests
 {
     /// <summary>
-    /// WI12 — the <c>heddle</c> CLI T4-successor scenario: render a C# enum from JSON data through the full dynamic
+    /// The <c>heddle</c> CLI T4-successor scenario: render a C# enum from JSON data through the full dynamic
     /// engine, plus the argument-handling surface. The codegen sample proves a build <c>Exec</c> step can turn data
     /// into source with no runtime Heddle dependency in the produced artifact.
     /// </summary>
@@ -99,6 +99,25 @@ namespace Heddle.Tool.Tests
             finally
             {
                 Directory.Delete(dir, recursive: true);
+            }
+        }
+
+        [Theory]
+        [InlineData("--model-json")]
+        [InlineData("--out")]
+        [InlineData("--root")]
+        public void MissingRenderOptionValueIsAUsageError(string option)
+        {
+            foreach (string value in new[] { null, "", "   ", "--root", "--model-json", "--out" })
+            {
+                var stdout = new StringWriter();
+                var stderr = new StringWriter();
+                var args = value == null
+                    ? new[] { "render", "example.heddle", option }
+                    : new[] { "render", "example.heddle", option, value };
+                Assert.Equal(2, Program.Run(args, stdout, stderr));
+                Assert.Empty(stdout.ToString());
+                Assert.Equal("Missing value for option '" + option + "'.", stderr.ToString().Trim());
             }
         }
 
