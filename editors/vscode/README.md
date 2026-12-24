@@ -16,8 +16,9 @@ server is unavailable.
 
 ## Configuration
 
-A `.heddle-lsp.json` at the workspace root replaces the settings below entirely, so it is the
-editor-agnostic carrier for teams. Without it, these settings apply:
+A `.heddle-lsp.json` at the workspace root overrides the model, workspace and compile settings.
+The server refreshes open documents when you change these settings or create, edit or remove
+the file. Leave the template root blank to resolve imports from the workspace root.
 
 | Setting | Purpose |
 |---|---|

@@ -42,6 +42,45 @@ namespace Heddle.Tests
         };
 
         [Fact]
+        public void EquivalentBudgetsShareACachedTemplateWithoutSharingCallerMutations()
+        {
+            var resolver = new TemplateResolver(Root);
+            var ctx = Context(OutputProfile.Html);
+            ctx.Options.RenderBudget = new RenderBudget { MaxOutputChars = 1 };
+            var restricted = resolver.GetTemplate("profile-flagship.heddle", "", out _, ctx);
+            ctx.Options.RenderBudget.MaxOutputChars = 1000;
+            restricted.Context.Options.RenderBudget.MaxOutputChars = 2000;
+            Assert.NotSame(restricted, resolver.GetTemplate("profile-flagship.heddle", "", out _, ctx));
+            ctx.Options.RenderBudget = new RenderBudget { MaxOutputChars = 1 };
+            Assert.Same(restricted, resolver.GetTemplate("profile-flagship.heddle", "", out _, ctx));
+            Assert.Throws<Heddle.Exceptions.TemplateRenderBudgetException>(() => restricted.Generate(Model()));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void CacheKeepsEachRequestsBudgetAndEncoder(bool restrictedFirst)
+        {
+            var resolver = new TemplateResolver(Root);
+            HeddleTemplate Lookup(bool restricted, bool url = false)
+            {
+                var ctx = Context(OutputProfile.Html);
+                if (restricted)
+                    ctx.Options.RenderBudget = new RenderBudget { MaxOutputChars = 1 };
+                if (url)
+                    ctx.Options.Encoder = System.Text.Encodings.Web.UrlEncoder.Default;
+                return resolver.GetTemplate("profile-flagship.heddle", "", out _, ctx);
+            }
+
+            var first = Lookup(restrictedFirst);
+            var second = Lookup(!restrictedFirst);
+            Assert.Throws<Heddle.Exceptions.TemplateRenderBudgetException>(() =>
+                (restrictedFirst ? first : second).Generate(Model()));
+            Assert.Contains("&lt;script&gt;", (restrictedFirst ? second : first).Generate(Model()));
+            Assert.Contains("%3Cscript%3E", Lookup(false, true).Generate(Model()));
+        }
+
+        [Fact]
         public void SameFileUnderBothProfilesYieldsTwoEntriesAndDifferentOutput()
         {
             HeddleTemplate.Configure(typeof(TemplateResolverProfileTests).GetTypeInfo().Assembly);

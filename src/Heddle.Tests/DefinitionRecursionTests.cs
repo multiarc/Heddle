@@ -71,6 +71,124 @@ namespace Heddle.Tests
             Assert.Equal(healthy, template.Generate(new RecursionProbeModel { Explode = false }));
         }
 
+        [Theory]
+        [InlineData("@raw(p1reentrant():p1witness())", true)]
+        [InlineData("@if(true){{@p1witness()@p1reentrant()}}", false)]
+        public void FailedNestedCompilationReleasesEarlierSiblings(string source, bool duringInitialization)
+        {
+            HeddleTemplate.Configure(typeof(DefinitionRecursionTests).Assembly);
+            DisposalWitnessExtension.Register();
+            ReentrantPublishExtension.Register();
+            DisposalWitnessExtension.Reset();
+            using var template = new HeddleTemplate("initial");
+            try
+            {
+                ReentrantPublishExtension.FailInitialization = duringInitialization;
+                ReentrantPublishExtension.FailCompletion = !duringInitialization;
+                Assert.False(template.Recompile(source).Success);
+                Assert.Equal("initial", template.Generate(null));
+                Assert.Equal(1, DisposalWitnessExtension.CreatedCount);
+                Assert.Equal(1, DisposalWitnessExtension.DisposedCount);
+                Assert.Equal(0, DisposalWitnessExtension.DoubleDisposeCount);
+            }
+            finally
+            {
+                ReentrantPublishExtension.FailInitialization = false;
+                ReentrantPublishExtension.FailCompletion = false;
+            }
+        }
+
+        [Fact]
+        public void AbandonedNestedArgumentsCannotCompleteAfterDisposal()
+        {
+            HeddleTemplate.Configure(typeof(DefinitionRecursionTests).Assembly);
+            DisposalWitnessExtension.Register();
+            ReentrantPublishExtension.Register();
+            DisposalWitnessExtension.Reset();
+            int completions = 0;
+            try
+            {
+                DisposalWitnessExtension.OnCompletion = () => completions++;
+                ReentrantPublishExtension.FailInitialization = true;
+                using var template = new HeddleTemplate("@if(true){{@raw(p1reentrant():p1witness())}}");
+                Assert.False(template.CompileResult.Success);
+                Assert.Equal(1, DisposalWitnessExtension.DisposedCount);
+                Assert.Equal(0, completions);
+            }
+            finally
+            {
+                DisposalWitnessExtension.OnCompletion = null;
+                ReentrantPublishExtension.FailInitialization = false;
+            }
+        }
+
+        [Fact]
+        public void FailedDirectiveInitializationReleasesItsCompiledBody()
+        {
+            HeddleTemplate.Configure(typeof(DefinitionRecursionTests).Assembly);
+            DisposalWitnessExtension.Register();
+            ReentrantPublishExtension.Register();
+            DisposalWitnessExtension.Reset();
+            using var template = new HeddleTemplate("initial");
+            try
+            {
+                for (int i = 1; i <= 2; i++)
+                {
+                    ReentrantPublishExtension.OnRender = () => throw new InvalidOperationException("initialization");
+                    var result = template.Recompile("@profile(){{html@p1witness()@p1reentrant()}}");
+                    Assert.False(result.Success);
+                    Assert.Equal("initial", template.Generate(null));
+                    Assert.Equal(i, DisposalWitnessExtension.CreatedCount);
+                    Assert.Equal(i, DisposalWitnessExtension.DisposedCount);
+                    Assert.Equal(0, DisposalWitnessExtension.DoubleDisposeCount);
+                }
+            }
+            finally
+            {
+                ReentrantPublishExtension.OnRender = null;
+            }
+        }
+
+        [Fact]
+        public void RemovedDirectiveReleasesItsNestedExtensions()
+        {
+            HeddleTemplate.Configure(typeof(DefinitionRecursionTests).Assembly);
+            DisposalWitnessExtension.Register();
+            DisposalWitnessExtension.Reset();
+            using (var template = new HeddleTemplate("@profile(){{html@p1witness()}}"))
+            {
+                Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+                Assert.Equal(1, DisposalWitnessExtension.CreatedCount);
+                Assert.Equal("", template.Generate(null));
+            }
+            Assert.Equal(1, DisposalWitnessExtension.DisposedCount);
+            Assert.Equal(0, DisposalWitnessExtension.DoubleDisposeCount);
+        }
+
+        [Fact]
+        public void ReplacementAndDisposalReleaseSharedDefinitionAndCallerBodiesOnce()
+        {
+            HeddleTemplate.Configure(typeof(DefinitionRecursionTests).Assembly);
+            DisposalWitnessExtension.Register();
+            DisposalWitnessExtension.Reset();
+            const string document =
+                "@% <box>{{@p1witness()@out()}} :: object %@\n@box(){{@p1witness()}}@box()";
+            using var template = new HeddleTemplate(document, new CompileContext(typeof(object)));
+            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+            int first = DisposalWitnessExtension.CreatedCount;
+            Assert.True(first >= 2);
+            Assert.Equal(0, DisposalWitnessExtension.DisposedCount);
+
+            var replacement = template.Recompile("@%<loop>{{@p1witness()@loop()}}%@\n@loop()",
+                new CompileContext(typeof(object)));
+            Assert.True(replacement.Success, replacement.ToString());
+            Assert.Equal(first, DisposalWitnessExtension.DisposedCount);
+            Assert.True(DisposalWitnessExtension.CreatedCount > first);
+            template.Dispose();
+            Assert.Equal(DisposalWitnessExtension.CreatedCount, DisposalWitnessExtension.DisposedCount);
+            Assert.Equal(0, DisposalWitnessExtension.DoubleDisposeCount);
+        }
+
         /// <summary>The guard itself still fires — giving the budget back on failure must not give it back on the
         /// way down a genuine recursion.</summary>
         [Fact]

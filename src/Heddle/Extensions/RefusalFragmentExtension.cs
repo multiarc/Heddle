@@ -14,6 +14,7 @@ namespace Heddle.Extensions
     internal sealed class RefusalFragmentExtension : AbstractExtension
     {
         private readonly RuntimeDocument _document;
+        internal RuntimeDocument Fragment => _document;
 
         internal RefusalFragmentExtension(RuntimeDocument document, BlockPosition callPosition)
         {
@@ -25,6 +26,13 @@ namespace Heddle.Extensions
             ExType parent)
         {
             return dataType;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                _document.Dispose();
+            base.Dispose(disposing);
         }
 
         public override object ProcessData(in Scope scope) => _document.Strategy.Execute(scope);

@@ -54,6 +54,178 @@ namespace Heddle.Tests
         // The ctor takes a file *inside* the root and resolves to its directory.
         private TemplateResolver Resolver() => new TemplateResolver(Path.Combine(_root, "anchor.txt"), false);
 
+        [Fact]
+        public void CachedViewDoesNotShareMutableBindingWithLaterPartialRequests()
+        {
+            var resolver = Resolver();
+            HeddleTemplate Lookup() => resolver.GetTemplate("index", "home", out _,
+                new CompileContext(new TemplateOptions
+                {
+                    RenderBudget = new RenderBudget { MaxOutputChars = 1 }
+                }, typeof(string)), TemplatePathType.View);
+
+            using var view = Lookup();
+            var first = view.Context;
+            first.Options.RenderBudget.MaxOutputChars = 2000;
+            first.OutputProfile = OutputProfile.Text;
+            first.ScopeType = typeof(int);
+
+            var cached = Lookup();
+            Assert.Same(view, cached);
+            using var partial = resolver.GetTemplate("bit", "home", out _, cached.Context, TemplatePathType.PartialView);
+            Assert.Throws<Heddle.Exceptions.TemplateRenderBudgetException>(() => partial.Generate(null));
+            Assert.Equal(OutputProfile.Html, partial.Context.OutputProfile);
+            Assert.Equal(typeof(string), partial.Context.ScopeType.Type);
+        }
+
+        [Fact]
+        public void ExplicitCreateDistinguishesFilesWithTheSameAlias()
+        {
+            Write("a.heddle", "A");
+            Write("b.heddle", "B");
+            var resolver = Resolver();
+            HeddleTemplate Lookup(string name) => resolver.Create("alias.heddle",
+                new CompileContext(new TemplateOptions(name) { RootPath = _root, FileNamePostfix = ".heddle" }));
+            Assert.Equal("A", Lookup("a").Generate(null));
+            Assert.Equal("B", Lookup("b").Generate(null));
+            Assert.Equal("A", Lookup("a").Generate(null));
+        }
+
+        public interface INamed { string Name { get; } }
+
+        public sealed class Named : INamed
+        {
+            public string Name => "class";
+            string INamed.Name => "interface";
+        }
+
+        public sealed class Rows
+        {
+            public string Name => "outer";
+            public Named[] Items => new[] { new Named() };
+        }
+
+        [Fact]
+        public void EmbeddedPartialUsesTheItemAsItsRoot()
+        {
+            Write("row.heddle", "@(::Name)");
+            using var template = new HeddleTemplate("@list(Items){{@partial(){{row}}}}",
+                new CompileContext(new TemplateOptions { RootPath = _root, FileNamePostfix = ".heddle" }, typeof(Rows)));
+            Assert.True(template.Compiled, template.CompileResult.ToString());
+            Assert.Equal("class", template.Generate(new Rows()));
+        }
+
+        [Fact]
+        public void EmbeddedPartialCannotBindTheEnclosingDefinitionProps()
+        {
+            Write("row.heddle", "@(style)");
+            const string text = "@%<card(style: string = \"plain\")>{{@partial(){{row}}}} :: object%@\n@card(this)";
+            using var template = new HeddleTemplate(text,
+                new CompileContext(new TemplateOptions { RootPath = _root, FileNamePostfix = ".heddle" }, typeof(object)));
+            Assert.False(template.Compiled);
+            Assert.Contains(template.CompileResult.ErrorList, e => e.DiagnosticId == "HED0001" && e.Error.Contains("style"));
+        }
+
+        [Fact]
+        public void ExplicitCreateKeysRootAndCurrentModelsSeparately()
+        {
+            Write("names.heddle", "@(::Name)");
+            var resolver = Resolver();
+            var options = new TemplateOptions("names") { RootPath = _root, FileNamePostfix = ".heddle" };
+            using var contract = resolver.Create("names.heddle",
+                new CompileContext(options, typeof(INamed)) { ScopeType = typeof(Named) });
+            using var concrete = resolver.Create("names.heddle", new CompileContext(options, typeof(Named)));
+            Assert.Equal("interface", contract.Generate(new Named()));
+            Assert.Equal("class", concrete.Generate(new Named()));
+        }
+
+        [Fact]
+        public void StandalonePartialBindsRootToTheModelPassedToGenerate()
+        {
+            Write("views/partial/home/root.heddle", "@(::Length)");
+            var context = new CompileContext(new TemplateOptions { RootPath = _root }, typeof(int))
+            {
+                ScopeType = typeof(string)
+            };
+            using var template = Resolver().GetTemplate("root", "home", out _, context, TemplatePathType.PartialView);
+            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+            Assert.Equal("3", template.Generate("abc"));
+        }
+
+        [Fact]
+        public void HostedViewsRetainCallerBudgetAndEncoderAcrossCacheHits()
+        {
+            Write("views/home/encoded.heddle", "@(this)");
+            var resolver = Resolver();
+            var options = new TemplateOptions();
+            HeddleTemplate View() => resolver.GetTemplate("encoded", "home", out _,
+                new CompileContext(options), TemplatePathType.View);
+            Assert.Equal("&lt;", View().Generate("<"));
+            var unrestricted = View();
+            options.MaxRecursionCount = 2;
+            Assert.NotSame(unrestricted, View());
+            Assert.Equal(2, View().Context.Options.MaxRecursionCount);
+            options.Encoder = System.Text.Encodings.Web.UrlEncoder.Default;
+            Assert.Equal("%3C", View().Generate("<"));
+            options.RenderBudget = new RenderBudget { MaxOutputChars = 1 };
+            Assert.Throws<Heddle.Exceptions.TemplateRenderBudgetException>(() => View().Generate("<"));
+        }
+
+        [Fact]
+        public void ReplacingACachedBindingDoesNotReplaceTheFileForOtherCallers()
+        {
+            var resolver = Resolver();
+            HeddleTemplate View() => resolver.GetTemplate("index", "home", out _, null, TemplatePathType.View);
+            var original = View();
+            Assert.True(original.Recompile("replacement").Success);
+            Assert.Equal("replacement", original.Generate(null));
+            Assert.Equal("[home-index]", View().Generate(null));
+            var cached = View();
+            cached.Dispose();
+            Assert.Equal("[home-index]", View().Generate(null));
+        }
+
+        [Fact]
+        public void InvalidPartialDoesNotPoisonSiblingOrParentDiagnostics()
+        {
+            Write("views/partial/home/bad.heddle", "@(Missing)");
+            var context = new CompileContext(new TemplateOptions { RootPath = _root }, typeof(string));
+            var resolver = Resolver();
+            using var invalid = resolver.GetTemplate("bad", "home", out _, context, TemplatePathType.PartialView);
+            Assert.False(invalid.CompileResult.Success);
+            Assert.Empty(context.CompileErrors);
+            Assert.Equal("[home-bit]", resolver.GetTemplate("bit", "home", out _, context,
+                TemplatePathType.PartialView).Generate("valid"));
+        }
+
+        [Theory]
+        [InlineData(TemplatePathType.View)]
+        [InlineData(TemplatePathType.PartialView)]
+        public void HostedGetTemplateReturnsMissingLocations(TemplatePathType kind)
+        {
+            var template = Resolver().GetTemplate("missing", "home", out var locations, null, kind);
+            Assert.Null(template);
+            Assert.NotEmpty(locations);
+            Assert.All(locations, path => Assert.Contains("missing.heddle", path));
+        }
+
+        [Fact]
+        public void PartialUsesMatchedPathAndInheritsParentBinding()
+        {
+            Write("parent.heddle", "parent");
+            Write("views/partial/home/typed.heddle", "part @(Length)");
+            var context = new CompileContext(new TemplateOptions("parent")
+            {
+                RootPath = _root, FileNamePostfix = ".heddle"
+            }, typeof(string)) { ControllerName = "parent" };
+            var resolver = Resolver();
+            var template = resolver.GetTemplate("typed", "home", out _, context, TemplatePathType.PartialView);
+            Assert.Equal("part 3", template.Generate("abc"));
+            Assert.Equal("parent", context.ControllerName);
+            Assert.Equal("part 1", resolver.GetTemplate("typed", "home", out _, context,
+                TemplatePathType.PartialView).Generate("x"));
+        }
+
         [Theory]
         [InlineData("index", "home", TemplatePathType.View, "[home-index]")]
         [InlineData("index", "", TemplatePathType.View, "[shared-index]")]

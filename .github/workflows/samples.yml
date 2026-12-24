@@ -49,6 +49,12 @@ jobs:
         dotnet-version: 10.0.x
     - name: Comparer self-test
       run: bash samples/tools/compare-golden-selftest.sh
+    - name: Leave a competing Debug source for the Release capture
+      if: matrix.sample == 'codegen-t4-successor'
+      run: |
+        debug=samples/codegen-t4-successor/obj/Debug/net10.0/heddle
+        mkdir -p "$debug"
+        printf '%s\n' '// stale Debug source' > "$debug/Heddle.CompiledForm.g.cs"
     - name: Run sample (capture mode)
       run: dotnet run --project samples/${{ matrix.sample }} -c Release -- --capture out
     - name: Compare against goldens

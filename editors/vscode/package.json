@@ -122,19 +122,26 @@
     "compile": "npm run check-types && npm run bundle",
     "watch": "node build/bundle.js --watch",
     "watch:types": "tsc -watch -p ./",
-    "pretest": "npm run compile",
+    "build-tests": "esbuild src/test/*.ts --platform=node --format=cjs --outdir=dist/test",
+    "build-server": "dotnet build ../../src/Heddle.LanguageServer && dotnet build ../../src/Heddle.LanguageServices.Tests.Corpus",
+    "pretest": "npm run copy-grammar && npm run compile && node --test build/startup.test.js && npm run build-tests && npm run build-server",
     "test": "node ./dist/test/runTest.js"
   },
   "dependencies": {
-    "vscode-languageclient": "^10.1.0"
+    "vscode-languageclient": "^12.0.0"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.6",
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.91.0",
     "@vscode/test-electron": "^2.4.0",
-    "@vscode/vsce": "3.9.2",
+    "@vscode/vsce": "4.1.1",
     "esbuild": "0.28.2",
     "typescript": "^5.5.0"
+  },
+  "overrides": {
+    "@vscode/vsce@4.1.1": {
+      "minimatch": "^11.0.21"
+    }
   }
 }

@@ -38,7 +38,10 @@ jobs:
       contents: read
 
   pack-tool:
+    needs: release-tag
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.release-tag.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
@@ -47,14 +50,13 @@ jobs:
         # Framework-dependent + R2R per-RID packs cross-pack from one runner (phase 6 D19).
         # -p:EnableToolR2R=true makes PublishReadyToRun visible at the RID-less outer restore so
         # the crossgen2 runtime packs for every RuntimeIdentifier are restored (else NETSDK1094).
-      - name: Pack heddle-lsp (manifest + per-RID + any)
-        run: dotnet pack src/Heddle.LanguageServer/Heddle.LanguageServer.csproj -c Release -o ./nupkg -p:EnableToolR2R=true
-      - name: Smoke — install and run --version
+      - name: Pack and verify heddle-lsp (manifest + per-RID + any)
         run: |
           set -euo pipefail
-          dotnet tool install --global Heddle.LanguageServer --add-source ./nupkg --version 3.0.0 || true
-          export PATH="$PATH:$HOME/.dotnet/tools"
-          heddle-lsp --version
+          project=src/Heddle.LanguageServer/Heddle.LanguageServer.csproj
+          if [[ -z "$VERSION" ]]; then VERSION=$(dotnet msbuild "$project" -getProperty:Version); fi
+          dotnet pack "$project" -c Release -o ./nupkg -p:EnableToolR2R=true -p:Version="$VERSION"
+          bash .github/scripts/verify-staged-lsp.sh ./nupkg "$VERSION"
       - uses: actions/upload-artifact@v7
         with:
           name: heddle-lsp-nupkg
@@ -68,7 +70,7 @@ jobs:
       contents: read
 
   vsix:
-    needs: release-tag
+    needs: [ release-tag, pack-tool ]
     runs-on: ubuntu-latest
     env:
       IS_TAG: ${{ needs.release-tag.outputs.is_tag }}
@@ -130,6 +132,10 @@ jobs:
           rm -rf "$RUNNER_TEMP/vsix-check"
           unzip -q ./*.vsix -d "$RUNNER_TEMP/vsix-check"
           node build/verify-vsix.js "$RUNNER_TEMP/vsix-check/extension"
+      - name: Exercise the packaged extension and bundled server in VS Code
+        if: matrix.target == 'linux-x64'
+        working-directory: editors/vscode
+        run: xvfb-run -a npm test -- "$RUNNER_TEMP/vsix-check/extension"
       - uses: actions/upload-artifact@v7
         with:
           name: heddle-vsix-${{ matrix.target }}
@@ -139,12 +145,8 @@ jobs:
   # published in one job. Packaging is separated from publishing exactly as in dotnet.yml: this job
   # starts from artifacts that are already known to have built, and only this job sees the token.
   #
-  # Why a token and not OIDC like the NuGet and npm jobs: the Marketplace's GitHub Trusted
-  # Publishing is still being built (microsoft/vsmarketplace#1422, staff 2026-09-14) and the Entra
-  # alternative needs an Azure subscription. VSCE_PAT is an Azure DevOps personal access token
-  # (organization "All accessible organizations", scope Marketplace: Manage) stored as a secret on
-  # the `marketplace` environment, so no other job can read it. When Trusted Publishing ships, this
-  # becomes `vsce publish --oidc` with `id-token: write` and the secret goes away.
+  # This environment holds the existing publisher credential. VSCE_PAT is an Azure DevOps
+  # personal access token for all accessible organizations with Marketplace Manage scope.
   marketplace-publish:
     needs: [ release-tests, vsix, release-tag ]
     if: ${{ needs.release-tag.outputs.is_tag == 'true' }}
@@ -178,9 +180,8 @@ jobs:
             echo "::error::Expected 7 VSIX packages (one per target in the vsix matrix), found ${count}."
             exit 1
           fi
-      # vsce comes from the extension's own lock file, so the version that publishes is the one the
-      # VSIXs were packaged with. This job only publishes finished VSIXs; it neither bundles (esbuild) nor
-      # signs (vsce-sign) nor stores credentials (keytar), which is all their install scripts set up.
+      # Use the same locked vsce version for packaging and publishing. The publisher
+      # consumes finished VSIXs and needs no dependency install scripts.
       - name: Install vsce
         working-directory: editors/vscode
         run: npm ci --ignore-scripts

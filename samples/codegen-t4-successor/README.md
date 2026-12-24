@@ -1,8 +1,8 @@
 # codegen-t4-successor
 
-**Shows:** Heddle as a build-time code/text generator — a T4 successor. `templates/report.heddle` is compiled at
-**build time** by `Heddle.Build` (the out-of-process host) into a typed entry point; the program calls it with zero runtime parse or
-compile. **Source of record:** [Build-Time Pre-compilation](../../docs/precompilation.md).
+This sample uses Heddle as a T4-style code generator. `Heddle.Build` compiles
+`templates/report.heddle` into a typed entry point at build time. The program calls it
+to render the report. See [Build-Time Pre-compilation](../../docs/precompilation.md).
 
 ## Run it
 
@@ -10,28 +10,20 @@ compile. **Source of record:** [Build-Time Pre-compilation](../../docs/precompil
 dotnet run --project samples/codegen-t4-successor
 ```
 
-`Heddle.Build` is a build-time-only package (`ReferenceOutputAssembly="false"`).
-It turns the template into `Heddle.Generated.Templates_Report` (emitted under `generated/` via
-`EmitCompilerGeneratedFiles`), which `Program.cs` invokes to render the report.
+The host writes `Heddle.CompiledForm.g.cs` and `Heddle.CompiledForm.bin` under
+`obj/<Configuration>/net10.0/heddle/` in this sample. The project embeds the binary.
+`Program.cs` calls `Heddle.Generated.Templates_Report.Generate` and checks that no
+`Heddle.Build*.dll` ships alongside the application. Rendering uses `Heddle.dll` at runtime.
 
-It also demonstrates the per-item `<HeddleTemplate>` metadata that only work end to end from a real project.
-`templates/report.heddle` carries **no** `@model` directive — its item declares
-`ModelType="Heddle.Samples.Codegen.BuildInfo"`, which types the template from the project file: the generated
-entry point takes a `BuildInfo` model (the golden pins the typed signature).
-`templates/_banner.heddle` carries `Precompile="false"` (import-only: no entry point, no manifest row) and
-`Name="Banner"`, an **additional** import name — the partial keeps its path-derived key *and* answers to `Banner`,
-so `report.heddle`'s `@<<{{Banner}}` and `@<<{{templates/_banner.heddle}}` both resolve. `Name` is not a rename:
-the generated entry class is still `Templates_Report`. This sample is the **behavioural gate** for that wiring —
-the unit suites inject the metadata directly and never cross `Heddle.Build.targets`, so if a
-metadatum stops flowing from MSBuild again the import stops resolving and this build fails with `HED7011`.
+The project file supplies two examples of `HeddleTemplate` metadata.
 
-The program also runs a **structural dependency check**: `Heddle.Build.dll` (the build host) must not be
-present in the runtime output — it is a build-time dependency only.
-
-> Precompilation moves the *parse/compile* to build time, not the render: the generated entry points serve
-> sites from the compiled-form table through the render **runtime** (`Heddle.dll`), which is intentionally
-> linked. What the sample asserts structurally is the honest, meaningful property: the **build host**
-> (`Heddle.Build`) is never a runtime dependency.
+- `templates/report.heddle` has no `@model` directive. Its item declares
+  `ModelType="Heddle.Samples.Codegen.BuildInfo"`, so the generated method takes a `BuildInfo`.
+- `templates/_banner.heddle` uses `Precompile="false"`. Its raw text remains in the binary
+  for imports, with no generated entry point or callable runtime registry entry.
+  `Name="Banner"` gives the file an additional build-time import name. Both
+  `@<<{{Banner}}` and `@<<{{templates/_banner.heddle}}` resolve. Importing by key emits
+  `HED7028`. If the alias is removed, the sample's `@<<{{Banner}}` fails with `HED4009`.
 
 ## Capture mode (what CI runs)
 
@@ -42,6 +34,8 @@ bash samples/tools/compare-golden.sh samples/codegen-t4-successor
 
 Writes `codegen-output.txt` (the rendered report), `dependency-report.txt` (the structural check result), and
 `generated-source.cs.txt` (the emitted entry-point source, with the engine version and content digests masked).
+Capture reads the intermediate source path recorded by the current build, so a Debug build can coexist
+with the Release comparison.
 
 ## What the golden pins
 

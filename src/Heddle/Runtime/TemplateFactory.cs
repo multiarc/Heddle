@@ -298,6 +298,21 @@ namespace Heddle.Runtime {
             try
             {
                 var extensionType = Volatile.Read(ref _registry)[templateName];
+                // An editor scope query may be reading an unsaved import. Leave
+                // workspace extension initialization to ordinary document analysis.
+                if (compileContext?.Analysis?.QueryScopesOnly == true && context?.ImportOrigin != null &&
+                    extensionType.Assembly != typeof(TemplateFactory).Assembly)
+                {
+                    // For a workspace extension inheriting AbstractExtension's
+                    // initializer, the engine can bind its body with the exact same
+                    // input and chain types without constructing the workspace type.
+                    var map = extensionType.GetInterfaceMap(typeof(IExtension));
+                    for (int i = 0; i < map.InterfaceMethods.Length; i++)
+                        if (map.InterfaceMethods[i].Name == nameof(IExtension.InitStart) &&
+                            map.TargetMethods[i].DeclaringType == typeof(Core.AbstractExtension))
+                            return new EmptyExtension { Position = absoluteTextPosition };
+                    return null;
+                }
                 var resultExtension = CreateExtension(extensionType);
                 resultExtension.Position = absoluteTextPosition;
                 return resultExtension;

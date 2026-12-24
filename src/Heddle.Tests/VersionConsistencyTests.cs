@@ -37,19 +37,81 @@ namespace Heddle.Tests
         private static string RepoRoot =>
             Path.GetDirectoryName(BuildSurfaceContractTests.FindRepoFile("Directory.Build.props"));
 
-        private static bool IsNotSource(string relative) =>
-            relative.Split(Path.DirectorySeparatorChar)
-                .Any(s => s == "bin" || s == "obj" || s.StartsWith("."));
+        private static IEnumerable<string> SourceProjects(string root, bool repositoryRoot = false,
+            Func<DirectoryInfo, IEnumerable<FileSystemInfo>> enumerate = null)
+        {
+            enumerate ??= directory => directory.EnumerateFileSystemInfos();
+            var pending = new Stack<DirectoryInfo>();
+            var start = new DirectoryInfo(root);
+            pending.Push(start);
+            while (pending.Count != 0)
+            {
+                var directory = pending.Pop();
+                foreach (var entry in enumerate(directory))
+                {
+                    if (entry.Name.StartsWith(".", StringComparison.Ordinal))
+                        continue;
+                    if (entry is not DirectoryInfo child)
+                    {
+                        if (entry.Extension.Equals(".csproj", StringComparison.OrdinalIgnoreCase))
+                            yield return entry.FullName;
+                        continue;
+                    }
+
+                    // Staged packages and build outputs can disappear during a test run.
+                    // Exclude them before traversal, even when they contain no projects.
+                    if (child.Name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                        child.Name.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
+                        child.Name == "node_modules" ||
+                        (repositoryRoot && directory == start && child.Name == "tmp") ||
+                        (child.Attributes & FileAttributes.ReparsePoint) != 0)
+                        continue;
+
+                    pending.Push(child);
+                }
+            }
+        }
+
+        /// <summary>Staged projects cannot change the gate. A nested source folder named tmp still counts.</summary>
+        [Fact]
+        public void VersionScanDistinguishesWorkspaceStagingFromSource()
+        {
+            string root = Path.GetFullPath(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
+            try
+            {
+                var excluded = new HashSet<string>();
+                foreach (string folder in new[] { "tmp", ".cache", "src/bin", "src/obj", "editors/node_modules" })
+                {
+                    var directory = Directory.CreateDirectory(Path.Combine(root, folder));
+                    excluded.Add(directory.FullName);
+                    File.WriteAllText(Path.Combine(directory.FullName, "Example.csproj"), "<Project />");
+                }
+
+                var source = Directory.CreateDirectory(Path.Combine(root, "src", "tmp"));
+                string project = Path.Combine(source.FullName, "Example.csproj");
+                File.WriteAllText(project, "<Project />");
+                File.WriteAllText(Path.Combine(root, "src", ".scratch.csproj"), "<Project />");
+
+                Assert.Equal(project, Assert.Single(SourceProjects(root, repositoryRoot: true, enumerate: directory =>
+                {
+                    Assert.DoesNotContain(directory.FullName, excluded);
+                    return directory.EnumerateFileSystemInfos();
+                })));
+            }
+            finally
+            {
+                if (Directory.Exists(root))
+                    Directory.Delete(root, recursive: true);
+            }
+        }
 
         [Fact]
         public void NoProjectStatesItsOwnVersion()
         {
             var offenders = new List<string>();
-            foreach (var project in Directory.EnumerateFiles(RepoRoot, "*.csproj", SearchOption.AllDirectories))
+            foreach (var project in SourceProjects(RepoRoot, repositoryRoot: true))
             {
                 var relative = project.Substring(RepoRoot.Length + 1);
-                if (IsNotSource(relative))
-                    continue;
                 foreach (Match m in Regex.Matches(File.ReadAllText(project),
                     @"<(Version|VersionPrefix|VersionSuffix|AssemblyVersion|FileVersion|PackageVersion)>"))
                     offenders.Add(relative + ": " + m.Value);
@@ -103,16 +165,17 @@ namespace Heddle.Tests
             Assert.Equal(Canonical, m.Groups["v"].Value);
         }
 
-        /// <summary>The LSP workflow installs the tool with an explicit <c>--version</c> literal.</summary>
+        /// <summary>The release job verifies the exact tagged tool before uploading the staged packages.</summary>
         [Fact]
-        public void TheLspWorkflowInstallsTheCanonicalToolVersion()
+        public void TheReleasePackVerifiesTheTaggedLanguageServer()
         {
-            var found = Regex.Matches(Read(".github/workflows/lsp.yml"), @"--version (?<v>\d+\.\d+\.\d+)")
-                .Cast<Match>()
-                .Select(m => m.Groups["v"].Value)
-                .ToList();
-            Assert.NotEmpty(found);
-            Assert.All(found, v => Assert.Equal(Canonical, v));
+            Assert.Contains("  vsix:\n    needs: [ release-tag, pack-tool ]", Read(".github/workflows/lsp.yml"));
+            var workflow = Read(".github/workflows/dotnet.yml");
+            var pack = workflow.IndexOf("dotnet pack -c Release -p:Version=${{ needs.release-tag.outputs.version }}", StringComparison.Ordinal);
+            var verify = workflow.IndexOf("run: bash .github/scripts/verify-staged-lsp.sh \"$RUNNER_TEMP/pkg\" \"${{ needs.release-tag.outputs.version }}\"\n", StringComparison.Ordinal);
+            var upload = workflow.IndexOf("name: nupkg-release", StringComparison.Ordinal);
+            Assert.True(pack >= 0 && verify > pack && upload > verify,
+                "The version from the tag must be checked against the staged package before upload.");
         }
 
         /// <summary>
@@ -184,11 +247,9 @@ namespace Heddle.Tests
 
             var src = Path.Combine(RepoRoot, "src");
             var unsigned = new List<string>();
-            foreach (var project in Directory.EnumerateFiles(src, "*.csproj", SearchOption.AllDirectories))
+            foreach (var project in SourceProjects(src))
             {
                 var relative = project.Substring(RepoRoot.Length + 1);
-                if (IsNotSource(relative))
-                    continue;
                 if (accepted.Contains(Path.GetFileName(project)))
                     continue;
 
@@ -226,12 +287,9 @@ namespace Heddle.Tests
         [Fact]
         public void CS8002IsNeverBlanketSuppressed()
         {
-            foreach (var project in Directory.EnumerateFiles(Path.Combine(RepoRoot, "src"), "*.csproj",
-                SearchOption.AllDirectories).Concat(new[] { Path.Combine(RepoRoot, "Directory.Build.props") }))
+            foreach (var project in SourceProjects(Path.Combine(RepoRoot, "src"))
+                .Concat(new[] { Path.Combine(RepoRoot, "Directory.Build.props") }))
             {
-                var relative = project.Substring(RepoRoot.Length + 1);
-                if (IsNotSource(relative))
-                    continue;
                 var withoutComments = Regex.Replace(File.ReadAllText(project), @"<!--.*?-->", string.Empty,
                     RegexOptions.Singleline);
                 Assert.DoesNotContain("CS8002", withoutComments);

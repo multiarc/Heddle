@@ -33,11 +33,8 @@ namespace Heddle.Tests
 
         private static bool RootNeedsLocals(HeddleTemplate t)
         {
-            var field = typeof(HeddleTemplate).GetField("_runtimeDocument", BindingFlags.NonPublic | BindingFlags.Instance);
-            var rtdoc = field.GetValue(t);
-            Assert.NotNull(rtdoc);
-            var prop = rtdoc.GetType().GetProperty("NeedsLocals", BindingFlags.NonPublic | BindingFlags.Instance);
-            return (bool)prop.GetValue(rtdoc);
+            Assert.NotNull(t.CurrentDocument);
+            return t.CurrentDocument.NeedsLocals;
         }
 
         [Fact]

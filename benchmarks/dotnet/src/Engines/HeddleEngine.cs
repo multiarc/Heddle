@@ -158,16 +158,11 @@ namespace Heddle.Benchmarks.Dotnet.Engines
 
                 case Sink.TextWriter:
                 {
-                    // A StringWriter would make this the string path with extra steps. The checksum
-                    // writer reads every character instead, which is what the technique claims to do
-                    // and what a counting writer would not prove.
                     var writer = new Gate.Materialisation.ChecksumTextWriter();
                     template.Generate(model, writer);
                     LastTextWriterHash = writer.Hash;
                     LastTextWriterCount = writer.Count;
-                    // Re-rendered to a string only so the GATE has something to compare; the bench
-                    // path calls RenderToSink, which never materialises a string at all.
-                    return template.Generate(model);
+                    return writer.ToString();
                 }
 
                 case Sink.Utf8:

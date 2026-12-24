@@ -36,6 +36,46 @@ namespace Heddle.LanguageServices.Tests
             Assert.Contains(LspServer.InformationalVersion, output);
         }
 
+        [Theory]
+        [InlineData(false, 1)]
+        [InlineData(true, 0)]
+        public async Task ServerTerminatesOnStdinClosureOrNormalExit(bool graceful, int expectedCode)
+        {
+            using var process = Process.Start(new ProcessStartInfo("dotnet", $"exec \"{ServerDll}\"")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false
+            });
+            try
+            {
+                var formatter = new SystemTextJsonFormatter();
+                Program.ConfigureFormatter(formatter);
+                using var client = new JsonRpc(new HeaderDelimitedMessageHandler(
+                    process.StandardInput.BaseStream, process.StandardOutput.BaseStream, formatter));
+                client.StartListening();
+                await client.InvokeWithParameterObjectAsync<InitializeResult>("initialize",
+                    new InitializeParams { Capabilities = JsonSerializer.Deserialize<JsonElement>("{}") })
+                    .WaitAsync(TimeSpan.FromSeconds(15));
+                if (graceful)
+                {
+                    await client.InvokeAsync<object>("shutdown").WaitAsync(TimeSpan.FromSeconds(5));
+                    await client.NotifyAsync("exit");
+                }
+                else
+                {
+                    process.StandardInput.Close();
+                }
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(expectedCode, process.ExitCode);
+            }
+            finally
+            {
+                if (!process.HasExited)
+                    process.Kill();
+            }
+        }
+
         [Fact]
         public async Task ColdStartInitializeAndFirstDiagnosticsUnderFiveSeconds()
         {

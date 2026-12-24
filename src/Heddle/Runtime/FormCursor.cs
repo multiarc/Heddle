@@ -27,6 +27,40 @@ namespace Heddle.Runtime
         /// <summary>The cursor armed by the in-flight materialization on this thread, if any.</summary>
         internal static FormCursor Current => _current;
 
+        // A materialized strategy can outlive every adapter that renders it. Retire
+        // compile-only chains at the end of replay, including those from nested bodies.
+        private List<TemplateChain> _directives;
+
+        internal void RetireAfterReplay(List<TemplateChain> directives)
+        {
+            (_directives ??= new List<TemplateChain>()).AddRange(directives);
+        }
+
+        private HashSet<TemplateItem> _retained;
+
+        internal bool Retains(TemplateItem item) => _retained?.Contains(item) == true;
+
+        internal void ReleaseDirectives(RuntimeDocument published)
+        {
+            if (_directives == null)
+                return;
+            if (published != null)
+            {
+                _retained = new HashSet<TemplateItem>();
+                published.CollectRenderItems(_retained);
+            }
+            try
+            {
+                foreach (var chain in _directives)
+                    chain.Dispose();
+            }
+            finally
+            {
+                _retained = null;
+                _directives.Clear();
+            }
+        }
+
         /// <summary>An item's correlation key inside one document. <c>Anchor</c> is what tells two
         /// composition imports apart: they expand inline, so their chains land in this document carrying
         /// positions that are offsets into two different files, and <c>Start</c> alone is not unique.

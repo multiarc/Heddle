@@ -93,11 +93,23 @@ namespace Heddle.Tool.Compile
                 sb.Append("                    bound = boundTemplate;\n");
                 sb.Append("                    if (bound == null)\n");
                 sb.Append("                    {\n");
+                if (template.UseRegisteredModel)
+                {
+                    // This wrapper has to accept object because the consumer cannot name the
+                    // metadata type. Use the actual build-time type for the typed lookup.
+                    sb.Append("                        global::Heddle.Precompiled.PrecompiledTemplates.Register(typeof(HeddleArtifact).Assembly);\n");
+                    sb.Append("                        if (!global::Heddle.Precompiled.PrecompiledTemplates.TryGet(")
+                        .Append(CSharpEscape.StringLiteral(template.Key)).Append(", out var entry))\n");
+                    sb.Append("                            throw new global::System.InvalidOperationException(\"Missing precompiled template.\");\n");
+                }
                 sb.Append("                        bound = global::Heddle.Precompiled.PrecompiledTemplates.BindTyped(\n");
                 sb.Append("                            typeof(HeddleArtifact).Assembly,\n");
                 sb.Append("                            ").Append(CSharpEscape.StringLiteral(template.Key))
                     .Append(",\n");
-                sb.Append("                            typeof(").Append(template.ModelTypeName).Append("));\n");
+                if (template.UseRegisteredModel)
+                    sb.Append("                            entry.ModelType);\n");
+                else
+                    sb.Append("                            typeof(").Append(template.ModelTypeName).Append("));\n");
                 sb.Append("                        boundTemplate = bound;\n");
                 sb.Append("                    }\n");
                 sb.Append("                }\n");
@@ -262,6 +274,7 @@ namespace Heddle.Tool.Compile
             internal string Key;
             internal string Sanitized;
             internal string ModelTypeName;
+            internal bool UseRegisteredModel;
             internal bool IsPublic = true;
             internal string ContentHash = string.Empty;
             internal int TemplateIndex;

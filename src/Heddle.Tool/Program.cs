@@ -44,9 +44,24 @@ namespace Heddle.Tool
             {
                 switch (args[i])
                 {
-                    case "--model-json": modelJsonPath = Next(args, ref i); break;
-                    case "--out": outPath = Next(args, ref i); break;
-                    case "--root": root = Next(args, ref i); break;
+                    case "--model-json":
+                    case "--out":
+                    case "--root":
+                        string option = args[i];
+                        if (++i == args.Length || string.IsNullOrWhiteSpace(args[i]) ||
+                            args[i].StartsWith("--", StringComparison.Ordinal))
+                        {
+                            stderr.WriteLine("Missing value for option '" + option + "'.");
+                            return 2;
+                        }
+
+                        if (option == "--model-json")
+                            modelJsonPath = args[i];
+                        else if (option == "--out")
+                            outPath = args[i];
+                        else
+                            root = args[i];
+                        break;
                     default:
                         if (args[i].StartsWith("-", StringComparison.Ordinal))
                         {
@@ -65,7 +80,7 @@ namespace Heddle.Tool
                 }
             }
 
-            if (string.IsNullOrEmpty(template))
+            if (string.IsNullOrWhiteSpace(template))
             {
                 stderr.WriteLine("A template path is required.");
                 stderr.WriteLine(Usage);
@@ -122,13 +137,6 @@ namespace Heddle.Tool
                 stderr.WriteLine("heddle: " + ex.Message);
                 return 3;
             }
-        }
-
-        private static string Next(string[] args, ref int i)
-        {
-            if (i + 1 >= args.Length)
-                throw new ArgumentException("Missing value for option '" + args[i] + "'.");
-            return args[++i];
         }
 
         private static bool IsHelp(string arg) =>

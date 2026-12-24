@@ -124,6 +124,7 @@ project.lock.json
 
 # VS Code extension build artifacts
 /editors/vscode/node_modules
+/editors/vscode/.vscode-test
 /editors/vscode/dist
 /editors/vscode/*.vsix
 /editors/vscode/server

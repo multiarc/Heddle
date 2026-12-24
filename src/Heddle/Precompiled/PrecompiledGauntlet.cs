@@ -25,12 +25,23 @@ namespace Heddle.Precompiled
         internal const string Hed7101 = Data.HeddleDiagnosticIds.PrecompiledGauntletFallback;
 
         /// <param name="requestModelType">The model type the request would compile the template against — the
-        /// requesting <see cref="Runtime.CompileContext.RootScopeType"/>'s <see cref="Type"/>. <c>null</c> means the
+        /// requesting <see cref="Runtime.CompileContext.ScopeType"/>'s <see cref="Type"/>. <c>null</c> means the
         /// caller makes no claim (a diagnostic pass rather than a request), and the model-type step is then skipped
         /// rather than guessed at.</param>
         internal static PrecompiledFallbackEvent? Validate(PrecompiledTemplateInfo entry, TemplateOptions options,
-            Func<PrecompiledExtensionBinding, Type, bool> bindingResolver, Type requestModelType = null)
+            Func<PrecompiledExtensionBinding, Type, bool> bindingResolver, Type requestModelType = null,
+            bool? dynamicBinding = null)
         {
+            // Type-only APIs cannot distinguish object from dynamic. A resolver with
+            // an explicit scope can, even after a Type-only lookup warmed the memo.
+            if (requestModelType == typeof(object) && dynamicBinding.HasValue && entry.ModelTypeIsAmbient
+                && (entry.UsesDynamicBinding || entry.ModelType == typeof(object))
+                && dynamicBinding.Value != entry.UsesDynamicBinding)
+            {
+                return CheckOptions(entry, options) ?? Fail(entry.Key, PrecompiledFallbackReason.ModelTypeMismatch,
+                    "Model binding: manifest=" + (entry.UsesDynamicBinding ? "dynamic" : "object") +
+                    " request=" + (dynamicBinding.Value ? "dynamic" : "object"));
+            }
             var shape = Shape.For(options, bindingResolver, requestModelType, typed: false);
             if (shape.IsMemoizable && entry.GauntletPassed(shape))
                 return null;
@@ -238,7 +249,7 @@ namespace Heddle.Precompiled
         /// asked for — so the request's model type does not participate and there is nothing here to compare.</para>
         /// <para>An ambient entry is the opposite: the template names no model, so the build compiled it against its
         /// own assumption while the dynamic tier would compile it against
-        /// <see cref="Runtime.CompileContext.RootScopeType"/>. Two different types there mean two different member
+        /// <see cref="Runtime.CompileContext.ScopeType"/>. Two different types there mean two different member
         /// resolutions — an <c>internal</c> member, a native expression's start type, a <c>@list</c> element — so the
         /// answer has to be identity rather than assignability. Assignability would let a derived request through on
         /// the strength of the cast the generated code performs, and the cast is not what decides the bytes: the
@@ -248,8 +259,7 @@ namespace Heddle.Precompiled
             if (!entry.ModelTypeIsAmbient || requestModelType == null)
                 return null;
 
-            // ExType.Dynamic's Type is System.Object, which is also what the build assumes for an untyped template,
-            // so a dynamic request and an untyped entry meet here as the same type rather than as two spellings.
+            // Type-only hosts and generated wrappers use System.Object for dynamic entries.
             var compiled = entry.ModelType ?? typeof(object);
             if (compiled == requestModelType)
                 return null;

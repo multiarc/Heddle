@@ -102,6 +102,25 @@ namespace Heddle.Tool.Tests
             }
         }
 
+        [Theory]
+        [InlineData("--model-json")]
+        [InlineData("--out")]
+        [InlineData("--root")]
+        public void MissingRenderOptionValueIsAUsageError(string option)
+        {
+            foreach (string value in new[] { null, "", "   ", "--root", "--model-json", "--out" })
+            {
+                var stdout = new StringWriter();
+                var stderr = new StringWriter();
+                var args = value == null
+                    ? new[] { "render", "example.heddle", option }
+                    : new[] { "render", "example.heddle", option, value };
+                Assert.Equal(2, Program.Run(args, stdout, stderr));
+                Assert.Empty(stdout.ToString());
+                Assert.Equal("Missing value for option '" + option + "'.", stderr.ToString().Trim());
+            }
+        }
+
         [Fact]
         public void HelpAndUnknownCommandReturnExpectedCodes()
         {

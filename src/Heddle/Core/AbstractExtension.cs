@@ -62,7 +62,10 @@ namespace Heddle.Core
             }
         }
 
-        protected bool InnerExist => _subTemplate != null;
+        protected bool InnerExist => _processStrategy != null;
+
+        internal bool HasExecutableBody => InnerExist;
+        internal RuntimeDocument CompiledBody => _subTemplate;
 
         public virtual void SetUpRenderType(RenderType renderType)
         {
@@ -77,7 +80,7 @@ namespace Heddle.Core
             if (compileScope == null)
                 throw new ArgumentNullException(nameof(compileScope));
 
-            RuntimeDocument subTemplate;
+            RuntimeDocument subTemplate = null;
             if (string.IsNullOrEmpty(parameterTemplate))
             {
                 subTemplate = null;
@@ -102,6 +105,11 @@ namespace Heddle.Core
                     subTemplate = HeddleCompiler.Compile(bodyText, newContext, parseContext, chainedType);
                     newContext.CompileContext.Compile();
                 }
+                catch
+                {
+                    subTemplate?.Dispose();
+                    throw;
+                }
                 finally
                 {
                     if (served)
@@ -117,7 +125,7 @@ namespace Heddle.Core
             // The record needs the real document even when the render path treats an empty body as
             // absent: removed-element orphans live in that document's map, and only its frame selects it.
             compiledDocument = subTemplate;
-            if (subTemplate == null || subTemplate.Empty)
+            if (subTemplate == null || !subTemplate.HasProcessors)
             {
                 result = null;
             }
@@ -151,7 +159,8 @@ namespace Heddle.Core
 
             if (subTemplate == null)
                 _innerResult = initContext.ParameterTemplate;
-            _subTemplate = subTemplate;
+            // Even a body with no renderable processors can own compile-time directives.
+            _subTemplate = compiledDocument;
             _processStrategy = subTemplate?.Strategy;
             _needsLocals = subTemplate?.NeedsLocals ?? false;
             return type;

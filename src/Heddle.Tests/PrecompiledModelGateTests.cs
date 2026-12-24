@@ -23,6 +23,16 @@ namespace Heddle.Tests
             public void Render(in Scope scope) => scope.Renderer.Render("x");
         }
 
+        [Fact]
+        public void DynamicAndStaticObjectBindingsExposeDifferentScopes()
+        {
+            using var dynamicRow = Adapter(null);
+            using var objectRow = Adapter(typeof(object));
+            Assert.True(dynamicRow.Context.ScopeType.IsDynamic);
+            Assert.False(objectRow.Context.ScopeType.IsDynamic);
+            Assert.Equal(typeof(object), objectRow.Context.ScopeType.Type);
+        }
+
         private class Base { }
 
         private sealed class Derived : Base { }

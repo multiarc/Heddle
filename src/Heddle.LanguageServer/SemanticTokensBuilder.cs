@@ -60,19 +60,20 @@ namespace Heddle.LanguageServer
             var lineTokens = new List<(int line, int character, int length, int type)>();
             foreach (var (start, length, type) in emitted)
             {
-                int remaining = length;
                 int cursor = start;
-                while (remaining > 0)
+                int end = System.Math.Min(start + length, analysis.Text.Length);
+                while (cursor < end)
                 {
                     var (line, character) = analysis.Lines.OffsetToPosition(cursor);
-                    int lineEnd = analysis.Lines.PositionToOffset(line + 1, 0);
-                    int available = lineEnd > cursor ? lineEnd - cursor : remaining;
-                    int take = available < remaining ? available : remaining;
-                    if (take <= 0)
-                        break;
-                    lineTokens.Add((line, character, take, type));
-                    cursor += take;
-                    remaining -= take;
+                    int next = line + 1 < analysis.Lines.LineCount
+                        ? System.Math.Min(end, analysis.Lines.PositionToOffset(line + 1, 0))
+                        : end;
+                    int contentEnd = next;
+                    while (contentEnd > cursor && analysis.Text[contentEnd - 1] is '\r' or '\n')
+                        contentEnd--;
+                    if (contentEnd > cursor)
+                        lineTokens.Add((line, character, contentEnd - cursor, type));
+                    cursor = next;
                 }
             }
 

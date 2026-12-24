@@ -9,8 +9,8 @@ using Heddle.Precompiled;
 namespace Heddle.LanguageServices
 {
     /// <summary>
-    /// Reads <c>.heddle-lsp.json</c> and produces <see cref="HeddleLanguageServiceOptions"/>. The file wins
-    /// field-by-field over client defaults. Every analysis-applicable <see cref="TemplateOptions"/> option maps
+    /// Reads <c>.heddle-lsp.json</c> and produces <see cref="HeddleLanguageServiceOptions"/>. The file replaces
+    /// client settings. Omitted fields use built-in defaults. Every analysis-applicable <see cref="TemplateOptions"/> option maps
     /// here with camelCased names and defaults from <see cref="HeddleBuildOptions"/> — the single table MSBuild
     /// props and <see cref="TemplateOptions"/> are pinned against. Profile/mode parse through
     /// <see cref="OutputProfileRules"/> shared with engine/build tier. Config typos keep defaults and log to
@@ -40,6 +40,26 @@ namespace Heddle.LanguageServices
 
         internal static HeddleLanguageServiceOptions Read(string workspaceRoot, string json)
         {
+            try
+            {
+                return ReadOptions(workspaceRoot, json);
+            }
+            // JsonElement.GetString can fail on an unpaired surrogate even after the document parses.
+            catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException)
+            {
+                return DefaultsWithWarning(workspaceRoot, "Invalid JSON. " + WorkspaceReflection.Describe(e));
+            }
+        }
+
+        private static HeddleLanguageServiceOptions DefaultsWithWarning(string workspaceRoot, string reason) =>
+            new HeddleLanguageServiceOptions
+            {
+                RootPath = workspaceRoot,
+                ConfigurationMessages = new[] { $"{FileName}: {reason} Using workspace defaults." }
+            };
+
+        private static HeddleLanguageServiceOptions ReadOptions(string workspaceRoot, string json)
+        {
             var assemblies = new List<string>();
             var messages = new List<string>();
             string rootPath = workspaceRoot;
@@ -49,10 +69,12 @@ namespace Heddle.LanguageServices
             var trimDirectiveLines = HeddleBuildOptions.DefaultTrimDirectiveLines;
             var maxRecursionCount = HeddleBuildOptions.DefaultMaxRecursionCount;
 
-            if (!string.IsNullOrWhiteSpace(json))
+            if (json != null)
             {
                 using var document = JsonDocument.Parse(json);
                 var element = document.RootElement;
+                if (element.ValueKind != JsonValueKind.Object)
+                    return DefaultsWithWarning(workspaceRoot, "Expected a JSON object.");
 
                 if (element.TryGetProperty(AssembliesKey, out var asm))
                 {
@@ -61,8 +83,13 @@ namespace Heddle.LanguageServices
                         foreach (var item in asm.EnumerateArray())
                         {
                             var value = item.ValueKind == JsonValueKind.String ? item.GetString() : null;
-                            if (!string.IsNullOrEmpty(value))
-                                assemblies.Add(Resolve(workspaceRoot, value));
+                            if (string.IsNullOrWhiteSpace(value))
+                            {
+                                messages.Add($"{FileName}: '{AssembliesKey}' entries must be nonempty path strings. Ignoring invalid entry.");
+                                continue;
+                            }
+                            if (TryResolve(workspaceRoot, value, AssembliesKey, messages, out var assembly))
+                                assemblies.Add(assembly);
                         }
                     }
                     else
@@ -71,8 +98,10 @@ namespace Heddle.LanguageServices
                     }
                 }
 
-                if (TryReadString(element, RootPathKey, messages, out var rawRoot))
-                    rootPath = Resolve(workspaceRoot, rawRoot);
+                if (TryReadString(element, RootPathKey, messages, out var rawRoot) &&
+                    !string.IsNullOrWhiteSpace(rawRoot) &&
+                    TryResolve(workspaceRoot, rawRoot, RootPathKey, messages, out var resolvedRoot))
+                    rootPath = resolvedRoot;
 
                 if (TryReadString(element, OutputProfileKey, messages, out var rawProfile))
                 {
@@ -115,8 +144,18 @@ namespace Heddle.LanguageServices
         internal static HeddleLanguageServiceOptions ReadFile(string workspaceRoot)
         {
             var path = string.IsNullOrEmpty(workspaceRoot) ? FileName : Path.Combine(workspaceRoot, FileName);
-            var json = File.Exists(path) ? File.ReadAllText(path) : null;
-            return Read(workspaceRoot, json);
+            try
+            {
+                return Read(workspaceRoot, File.ReadAllText(path));
+            }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return Read(workspaceRoot, null);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                return DefaultsWithWarning(workspaceRoot, "Cannot read file. " + WorkspaceReflection.Describe(e));
+            }
         }
 
         /// <summary><c>true</c> when key is present and is a JSON string; wrong kind is reported and treated as absent.</summary>
@@ -194,13 +233,22 @@ namespace Heddle.LanguageServices
                 "{0}: '{1}' must be {2} but is {3}. Ignoring it.",
                 FileName, key, accepted, kind);
 
-        private static string Resolve(string root, string path)
+        private static bool TryResolve(string root, string path, string key, List<string> messages, out string resolved)
         {
-            if (string.IsNullOrEmpty(path))
-                return path;
-            if (Path.IsPathRooted(path) || string.IsNullOrEmpty(root))
-                return path;
-            return Path.Combine(root, path);
+            try
+            {
+                resolved = Path.IsPathRooted(path) || string.IsNullOrEmpty(root) ? path : Path.Combine(root, path);
+                // Combine alone accepts invalid paths, including embedded nulls. Validate
+                // before constructing the workspace assembly loader, keeping the original spelling.
+                _ = Path.GetFullPath(resolved);
+                return true;
+            }
+            catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException)
+            {
+                messages.Add($"{FileName}: invalid path in '{key}'. Ignoring it. " + WorkspaceReflection.Describe(e));
+                resolved = null;
+                return false;
+            }
         }
     }
 }

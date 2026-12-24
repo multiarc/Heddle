@@ -41,6 +41,7 @@ namespace Heddle.Precompiled
                 throw new ArgumentOutOfRangeException(nameof(rowIndex));
             var row = artifact.Templates[rowIndex];
 
+            RegisteringAssembly = registeringAssembly;
             _loaded = loaded;
             _rowIndex = rowIndex;
             _siteTable = siteTable;
@@ -64,6 +65,8 @@ namespace Heddle.Precompiled
             MemberRows = OwnedMemberRows(artifact, loaded.SitesFor(rowIndex), rowIndex);
         }
 
+        internal Assembly RegisteringAssembly { get; }
+
         public string Key { get; }
 
         /// <summary>Optional registered template name, normalized by <see cref="TemplateKey"/> rules. Null when
@@ -74,8 +77,8 @@ namespace Heddle.Precompiled
         public Type EntryPointType { get; }
 
         /// <summary>The type the generated code was compiled against — the declared <c>@model</c>/<c>::</c> type, the
-        /// <c>ModelType</c> item metadata when the template declares neither, and <c>System.Object</c> when nothing
-        /// typed it. Null only in a hand-written manifest that declines to say.
+        /// <c>ModelType</c> item metadata when the template declares neither, or null for a dynamic row
+        /// (including an entry with no declaration or metadata).
         /// <para>Resolved by name against the assemblies loaded so far. Registration can run before the
         /// model's assembly loads (a module initializer, a plugin host), so a miss is not final: it is looked
         /// up again on each read until it resolves, and a resolved type is kept — the read is then one field
@@ -95,7 +98,7 @@ namespace Heddle.Precompiled
         }
 
         /// <summary>True when the template declares no <c>@model</c> directive, so <see cref="ModelType"/> is the
-        /// <b>build's</b> answer (the <c>ModelType</c> item metadata, else <c>System.Object</c>) rather than a type
+        /// <b>build's</b> answer (the <c>ModelType</c> item metadata, else dynamic) rather than a type
         /// the template pins on both tiers. The dynamic tier would type the same template from the requesting
         /// <c>CompileContext</c>'s model type instead, so the gauntlet requires the two to agree before it will serve
         /// such an entry, and reports <see cref="PrecompiledFallbackReason.ModelTypeMismatch"/> when they do not.
@@ -105,6 +108,9 @@ namespace Heddle.Precompiled
         public bool ModelTypeIsAmbient { get; }
 
         public bool IsDynamic { get; }
+
+        // The recorded type is authoritative even for rows written before IsDynamic was populated.
+        internal bool UsesDynamicBinding => !NamesAType(_modelTypeRef);
 
         /// <summary>SHA-256 (lowercase hex) of the template's <b>decoded text</b> re-encoded as UTF-8 without a BOM
         /// — the canonical staleness identity computed by <see cref="ContentHash.HashText"/> on both
@@ -135,19 +141,20 @@ namespace Heddle.Precompiled
         /// <see cref="Strategy"/> path. Unbound names fail the compile (the gauntlet reports them as
         /// <c>UnsupportedFunction</c> first); deferral never re-arms at load, so a missing name cannot
         /// silently become an empty render. Thread-safe; faults memoize like strategies.</summary>
-        internal IProcessStrategy GetStrategy(TemplateOptions request)
+        internal IProcessStrategy GetStrategy(TemplateOptions request) => GetBinding(request).Strategy;
+
+        internal (IProcessStrategy Strategy, OutputProfile Profile) GetBinding(TemplateOptions request)
         {
             var shape = RequestShape.For(request);
-            IProcessStrategy memoized;
+            (IProcessStrategy Strategy, OutputProfile Profile) memoized;
             // Copy-on-write publication, so a resolution that only reads an already-materialized shape —
             // which is every resolution after the first — takes no monitor.
             if (Volatile.Read(ref _requestStrategies).TryGetValue(shape, out memoized))
                 return memoized;
             lock (_materializeLock)
             {
-                IProcessStrategy strategy;
-                if (_requestStrategies.TryGetValue(shape, out strategy))
-                    return strategy;
+                if (_requestStrategies.TryGetValue(shape, out memoized))
+                    return memoized;
                 MaterializationFaultException fault = null;
                 if (ModelTypeUnresolved)
                 {
@@ -156,20 +163,20 @@ namespace Heddle.Precompiled
                     _requestFaults[shape] = Fault(PrecompiledFallbackReason.MemberBindingMismatch,
                         "Type '" + _modelTypeNominal + "': manifest=" + AssemblyOf(_modelTypeRef) +
                         " live=<unresolved>");
-                    return null;
+                    return default;
                 }
 
                 try
                 {
-                    strategy = MaterializeNow(request);
+                    memoized = MaterializeNow(request);
                 }
                 catch (MaterializationFaultException e)
                 {
                     fault = e;
-                    strategy = null;
+                    memoized = default;
                 }
-                var updated = new Dictionary<RequestShape, IProcessStrategy>(_requestStrategies);
-                updated.Add(shape, strategy);
+                var updated = new Dictionary<RequestShape, (IProcessStrategy Strategy, OutputProfile Profile)>(_requestStrategies);
+                updated.Add(shape, memoized);
                 Volatile.Write(ref _requestStrategies, updated);
                 _requestFaults.Remove(shape);
                 if (fault != null)
@@ -180,7 +187,7 @@ namespace Heddle.Precompiled
                     _materializationReason = fault != null ? (PrecompiledFallbackReason?)fault.Reason : null;
                     _materializationDetail = fault != null ? fault.Detail : null;
                 }
-                return strategy;
+                return memoized;
             }
         }
 
@@ -253,8 +260,8 @@ namespace Heddle.Precompiled
         private bool _materialized;
         private PrecompiledFallbackReason? _materializationReason;
         private string _materializationDetail;
-        private Dictionary<RequestShape, IProcessStrategy> _requestStrategies =
-            new Dictionary<RequestShape, IProcessStrategy>();
+        private Dictionary<RequestShape, (IProcessStrategy Strategy, OutputProfile Profile)> _requestStrategies =
+            new Dictionary<RequestShape, (IProcessStrategy Strategy, OutputProfile Profile)>();
         private readonly Dictionary<RequestShape, MaterializationFaultException> _requestFaults =
             new Dictionary<RequestShape, MaterializationFaultException>();
 
@@ -411,7 +418,7 @@ namespace Heddle.Precompiled
         /// <summary>Runs the materialization entry over the kept bytes. Called once per request
         /// shape under <see cref="_materializeLock"/>; every failure mode becomes a
         /// <see cref="MaterializationFaultException"/> in gauntlet taxonomy, never a raw exception.</summary>
-        private IProcessStrategy MaterializeNow(TemplateOptions request)
+        private (IProcessStrategy Strategy, OutputProfile Profile) MaterializeNow(TemplateOptions request)
         {
             var artifact = _loaded.Artifact;
 
@@ -487,18 +494,33 @@ namespace Heddle.Precompiled
             }
 
             if (scope.CompileErrors.Count != 0)
-                throw ClassifyCompileErrors(Key, scope.CompileErrors);
+            {
+                var fault = ClassifyCompileErrors(Key, scope.CompileErrors);
+                document?.Dispose();
+                throw fault;
+            }
 
             if (document == null || document.Strategy == null)
                 throw Fault(PrecompiledFallbackReason.ExtensionInitCompileError,
                     "Template '" + Key + "' materialized to no strategy.");
+            // Preserve the post-directive profile with this materialization, independently
+            // of the request fingerprint used for validation.
+            var profile = scope.CompileContext.OutputProfile;
+            // The form cursor has retired compile-only chains. A static document
+            // also has no executable processors to retain.
+            if (!document.HasProcessors)
+            {
+                var literal = document.Strategy;
+                document.Dispose();
+                return (literal, profile);
+            }
             // The dynamic tier provisions the root locals frame in HeddleTemplate.Render; the
             // precompiled sinks provision none (the frame rides the strategy). A needs-locals root
             // (any [ScopeChannel] participant: branches, slots) must therefore self-wrap, or its
             // opener's published state is invisible to its terminal at render.
-            return document.NeedsLocals
+            return (document.NeedsLocals
                 ? (IProcessStrategy)new LocalsFrameStrategy(document.Strategy)
-                : document.Strategy;
+                : document.Strategy, profile);
         }
 
         /// <summary>The loader's <c>ScopeLocals</c>-provisioning decorator, for the one body materialization
@@ -915,8 +937,10 @@ namespace Heddle.Precompiled
                     template.RootDocumentRef >= artifact.Documents.Count)
                     continue;
                 var document = artifact.Documents[template.RootDocumentRef];
+                // An empty import is still present. Dropping it would allow the
+                // deployment filesystem to supply different bytes during replay.
                 string text = document?.RawText;
-                if (string.IsNullOrEmpty(text))
+                if (text == null)
                     continue;
                 if (!string.IsNullOrEmpty(template.Key) && !contents.ContainsKey(template.Key))
                     contents.Add(template.Key, text);

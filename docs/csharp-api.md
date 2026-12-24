@@ -166,7 +166,7 @@ don't flush the partial output as if it were complete.
 | `HeddleCompileResult Compile(CompileContext context)` | Compile the file described by `context.Options`; optionally starts a file watcher (see below). |
 | `HeddleCompileResult Compile(string document, ExType modelType = null)` | Compile an inline string. |
 | `HeddleCompileResult Recompile(string newDocument, CompileContext context = null)` | Replace the current template with a new string. |
-| `HeddleCompileResult Recompile(ExType newModelType)` | Recompile the current source against a new model type. |
+| `HeddleCompileResult Recompile(ExType newModelType)` | Recompile the original source with the existing options and a new model type. A precompiled binding has no source for this overload. Use the string overload to replace it. |
 | `HeddleCompileResult TryCompilation(CompileContext context)` | **Dry run**: runs the full compile pipeline but publishes nothing onto the instance. |
 | `HeddleCompileResult TryCompilation(string document, TemplateOptions options = null, ExType modelType = null)` | Dry run for an inline string. |
 
@@ -183,9 +183,9 @@ already‑compiled instance throws `TemplateInitException`.
 | Member | Meaning |
 | --- | --- |
 | `HeddleCompileResult CompileResult` | Result of the most recent compile. |
-| `bool Compiled` | True once a runtime document exists. |
-| `bool Empty` | True if the compiled template produces no output. |
-| `CompileContext Context` | The context the template was compiled with. |
+| `bool Compiled` | True once a runtime document or a precompiled strategy is ready to render. |
+| `bool Empty` | True if the template has no output pieces. Literal text counts as output. A dynamic piece can still produce an empty value for a particular model. |
+| `CompileContext Context` | The active compile context. For a precompiled template this exposes the binding options and model type. |
 
 ### File watching
 
@@ -212,6 +212,11 @@ empty/whitespace‑only save (a common mid‑write editor truncation) is a no‑
 last‑good document. The event `sender` is always the `HeddleTemplate` itself, never the internal
 watcher. In‑flight renders during a reload observe a coherent old‑or‑new document, and the
 superseded document is released once no render holds it.
+
+A file that was read successfully but failed to compile stays watched so a subsequent edit can fix it.
+Starting a fresh `Compile` on that failed instance retires its previous watcher. Only a new
+watched file compile installs another one. A successful explicit `Recompile` also retires the
+previous watcher. Pending callbacks from retired watchers cannot replace the new document.
 
 > **Scope.** File watching is a **local development‑time** reload feature built on
 > `FileSystemWatcher`, and inherits its platform limits: no reliable delivery on network/UNC
@@ -356,10 +361,17 @@ var options = new TemplateOptions(Path.GetFileNameWithoutExtension(path))
 `TemplateResolver` also accepts a default profile and trimming setting:
 `new TemplateResolver(rootPath, checkFileChange, OutputProfile.Html)` and the four‑parameter
 `new TemplateResolver(rootPath, checkFileChange, OutputProfile.Html, trimDirectiveLines: true)`.
-The two‑parameter constructor uses the 2.0 defaults `(Html, true)`; a per‑call
-`CompileContext`'s options override both resolver defaults, and the resolver caches each
-template under a key suffixed by profile **and** trimming so one resolver can serve every
-combination without a collision.
+The two-parameter constructor uses the defaults `(Html, true)`. Options on a per-call
+`CompileContext` override those defaults. Dynamic cache entries distinguish model bindings,
+output profiles, trimming, encoders, render budgets and compile settings. An explicitly recompiled or
+disposed template leaves the cache. The resolver compares budgets by their limits and captures
+them when binding, so changing a caller's budget cannot relax another render's limits.
+For a cached template, each read of `Context` returns a snapshot of the binding. Keep that
+snapshot if you want to customize the context for a separate partial request.
+A hosted view uses the caller's encoder and render limits. A separately resolved partial
+inherits the caller's current model type and effective profile and loads the file selected by
+the resolver. Its root is the model passed to its own `Generate` call. A missing view
+or partial returns `null` with the locations searched.
 
 ---
 

@@ -15,6 +15,7 @@ namespace Heddle.LanguageServices
     internal sealed class ModelAssemblyManager
     {
         private ModelAssemblyContext _context;
+        private IReadOnlyList<Assembly> _registered = Array.Empty<Assembly>();
 
         /// <summary>A weak reference to the last-unloaded context — used by the reload/collection test.</summary>
         internal WeakReference LastUnloaded { get; private set; }
@@ -23,11 +24,42 @@ namespace Heddle.LanguageServices
 
         internal IReadOnlyList<Assembly> Load(IReadOnlyList<string> paths, Action<string> log)
         {
-            if (paths == null || paths.Count == 0)
-                return Array.Empty<Assembly>();
+            var assemblies = new List<Assembly>();
+            ModelAssemblyContext next = null;
+            try
+            {
+                if (paths != null && paths.Count != 0)
+                    LoadFiles(paths, log, assemblies, out next);
+                AssemblyHelper.ReplaceWorkspaceModels(_registered, assemblies);
+            }
+            catch
+            {
+                // A failed load can occur before the swap or while rebuilding the engine's type maps.
+                // Withdraw either set that was published and retire both contexts.
+                try
+                {
+                    assemblies.AddRange(_registered);
+                    AssemblyHelper.ReplaceWorkspaceModels(assemblies, Array.Empty<Assembly>());
+                }
+                finally
+                {
+                    next?.Unload();
+                    RetireContext();
+                }
+                throw;
+            }
 
+            RetireContext();
+            _registered = assemblies;
+            _context = next;
+            return assemblies;
+        }
+
+        private void LoadFiles(IReadOnlyList<string> paths, Action<string> log, List<Assembly> assemblies,
+            out ModelAssemblyContext context)
+        {
             string loading = null;
-            var context = new ModelAssemblyContext(paths, (requested, engine) =>
+            context = new ModelAssemblyContext(paths, (requested, engine) =>
             {
                 // Said once per workspace assembly and version, not on every reload.
                 string said = loading + "|" + requested.FullName;
@@ -37,7 +69,6 @@ namespace Heddle.LanguageServices
                     requested.Version + "; the language server runs " + engine.GetName().Version +
                     " and uses its own engine for it, so completions and diagnostics follow the server's version.");
             });
-            var assemblies = new List<Assembly>();
             foreach (var path in paths)
             {
                 if (string.IsNullOrEmpty(path) || !File.Exists(path))
@@ -84,11 +115,6 @@ namespace Heddle.LanguageServices
 
                 assemblies.Add(assembly);
             }
-
-            if (assemblies.Count > 0)
-                AssemblyHelper.RegisterModelAssemblies(assemblies);
-            _context = context;
-            return assemblies;
         }
 
         /// <summary>Whether a configured path is one of the engine's own assemblies. Those are never loaded from a
@@ -118,9 +144,21 @@ namespace Heddle.LanguageServices
 
         internal void Unload()
         {
+            try
+            {
+                AssemblyHelper.ReplaceWorkspaceModels(_registered, Array.Empty<Assembly>());
+            }
+            finally
+            {
+                RetireContext();
+            }
+        }
+
+        private void RetireContext()
+        {
+            _registered = Array.Empty<Assembly>();
             if (_context == null)
                 return;
-            AssemblyHelper.UnregisterModelAssemblies();
             LastUnloaded = new WeakReference(_context);
             _context.Unload();
             _context = null;

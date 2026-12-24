@@ -174,6 +174,7 @@ namespace Heddle.Benchmarks.Dotnet
             // published as a straight speed win.
             foreach (var workload in covered)
             {
+                string reference = null;
                 foreach (var sink in new[] { Engines.HeddleEngine.Sink.String,
                                              Engines.HeddleEngine.Sink.TextWriter,
                                              Engines.HeddleEngine.Sink.Utf8 })
@@ -193,6 +194,14 @@ namespace Heddle.Benchmarks.Dotnet
                         continue;
                     }
 
+                    if (sink == Engines.HeddleEngine.Sink.String)
+                        reference = dynamic;
+                    if (!string.Equals(reference, dynamic, StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine(
+                            $"[FAIL] {workload} / {Engines.HeddleEngine.SinkLabel(sink)}: runtime sink differs from string output.");
+                        failures++;
+                    }
                     if (!string.Equals(dynamic, precompiled, StringComparison.Ordinal))
                     {
                         Console.Error.WriteLine(
@@ -207,9 +216,9 @@ namespace Heddle.Benchmarks.Dotnet
                 Console.WriteLine(
                     $"  parity: {covered.Count} workloads x 3 sinks agree byte-for-byte with the runtime tier.");
 
-            // The P3-R8 materialisation trailer: artifact size in bytes and materialization time
-            // per workload, measured here behind the same gate that proved the bytes.
-            StartupBenchmarks.WriteGateTrailer(covered);
+            // Only report warm timings for workloads that passed the parity check.
+            if (failures == 0)
+                StartupBenchmarks.WriteGateTrailer(covered);
 
             foreach (var workload in uncovered)
             {

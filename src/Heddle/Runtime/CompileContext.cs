@@ -6,6 +6,15 @@ using Heddle.Precompiled.CompiledForm;
 using Heddle.Runtime.Expressions;
 
 namespace Heddle.Runtime {
+    // Shared only by the editor's analysis of one document and its child scopes.
+    internal sealed class CompileAnalysis
+    {
+        internal System.Threading.CancellationToken CancellationToken;
+        internal bool CSharpTierUsed;
+        internal bool QueryScopesOnly;
+        internal int RemainingPartials = ParserSettings.MaxImportExpansions;
+    }
+
     internal class DelayedTemplate
     {
         public CompileScope NewScope;
@@ -61,6 +70,10 @@ namespace Heddle.Runtime {
 
         public bool Compiled { get; internal set; }
 
+        // A failed parse consumes this context even when finalization never ran.
+        // Each child context starts its own compile while sharing the parent diagnostics.
+        internal bool TemplateStarted { get; set; }
+
         public List<HeddleCompileError> CompileErrors { get; }
 
         public List<HeddleCompileWarning> CompileWarnings { get; }
@@ -77,14 +90,11 @@ namespace Heddle.Runtime {
         internal ScopeMap ScopeMap { get; }
 
         /// <summary>
-        /// The once-per-definition-per-compile prop-layout cache. Shared through the private copy ctor
-        /// exactly like <see cref="CompiledItems"/> — one compile, one cache. Keyed by a stable definition
-        /// identity (name + declaration position) rather than the <see cref="DefinitionItem"/> instance, because
-        /// context isolation copies definitions per body: two call sites of one definition therefore share the
-        /// same resolved <see cref="PropLayout"/> instance (the two-site invariant). A refusal fragment takes its
-        /// own, because it parses its own text and its definition positions are not this document's.
+        /// Definition layouts use the body origin shared by parser-isolated copies.
+        /// Separate bodies may declare the same name at the same relative position.
+        /// Extension layouts use their runtime Type as the key.
         /// </summary>
-        internal Dictionary<string, PropLayout> ResolvedPropLayouts { get; }
+        internal Dictionary<object, PropLayout> ResolvedPropLayouts { get; }
 
         /// <summary>
         /// The active prop layout while compiling a definition body. <c>null</c> outside a props-declaring
@@ -115,13 +125,16 @@ namespace Heddle.Runtime {
 
         /// <summary>
         /// The once-per-component-per-compile region-layout cache, mirroring
-        /// <see cref="ResolvedPropLayouts"/> (same stable name+position key; shared through the copy ctor).
+        /// <see cref="ResolvedPropLayouts"/> (same body identity, shared through the copy ctor).
         /// </summary>
-        internal Dictionary<string, RegionLayout> ResolvedRegionLayouts { get; }
+        internal Dictionary<ParseContext, RegionLayout> ResolvedRegionLayouts { get; }
 
         public string ControllerName { get; set; }
 
         internal List<DelayedTemplate> DelayedTemplates { get; } = new List<DelayedTemplate>();
+        // A named partial has a new document and C# scope, but belongs to this same compile.
+        internal HashSet<string> ActivePartials { get; set; }
+        internal CompileAnalysis Analysis { get; set; }
         private ExType _scopeType;
         private readonly CSharpContext _csharpContext;
         private bool _recordForm;
@@ -174,14 +187,18 @@ namespace Heddle.Runtime {
             return new CompileContext(context, modelType: scopeType, refusalFragment: true);
         }
 
+        // A partial has its own source positions and diagnostic lists. Keep the
+        // binding and recording state, and forward child diagnostics at the call site.
+        internal CompileContext ForPartialCompilation() => new CompileContext(this, partialDocument: true);
+
         private CompileContext(CompileContext context, string fileName = null, ExType modelType = null,
-            bool refusalFragment = false)
+            bool refusalFragment = false, bool partialDocument = false)
         {
             if (context == null)
                 throw new ArgumentNullException(nameof(context));
             // Two kinds of parent state meet here, and a refusal fragment keeps only the first.
             //
-            // Where the compile SITS in the document is inherited by every child, the fragment included:
+            // In-document child scopes, including refusal fragments, inherit the caller's position:
             // the root type a '::' read resolves against, the prop layout and slot type of the definition
             // body around it, the call's region fills, the reader an '@<<' import expands through, the
             // controller, the options and the output profile. A fragment recompiles a call that stood
@@ -199,28 +216,34 @@ namespace Heddle.Runtime {
             DeferUnboundFunctions = !refusalFragment && context.DeferUnboundFunctions;
             ImportReader = context.ImportReader;
             ImportIdentifier = context.ImportIdentifier;
-            RootScopeType = context.RootScopeType;
-            CompiledItems = refusalFragment
+            // A partial starts a new render with the current model as root and
+            // without the caller's prop slots, slot argument or region fills.
+            RootScopeType = partialDocument ? context.ScopeType : context.RootScopeType;
+            bool independentDocument = refusalFragment || partialDocument;
+            CompiledItems = independentDocument
                 ? new Dictionary<OutputItem, CompiledElement>()
                 : context.CompiledItems;
-            ResolvedPropLayouts = refusalFragment
-                ? new Dictionary<string, PropLayout>()
+            ResolvedPropLayouts = independentDocument
+                ? new Dictionary<object, PropLayout>()
                 : context.ResolvedPropLayouts;
-            CompileErrors = refusalFragment ? new List<HeddleCompileError>() : context.CompileErrors;
-            CompileWarnings = refusalFragment ? new List<HeddleCompileWarning>() : context.CompileWarnings;
+            CompileErrors = independentDocument ? new List<HeddleCompileError>() : context.CompileErrors;
+            CompileWarnings = independentDocument ? new List<HeddleCompileWarning>() : context.CompileWarnings;
             ControllerName = context.ControllerName;
-            // The fragment is the same file under the same options, so it shares the instance rather than
-            // taking a renamed copy the way a partial or an import does.
-            Options = refusalFragment ? context.Options : new TemplateOptions(context.Options, fileName);
+            // A partial already has its file-specific options from the queued scope.
+            Options = independentDocument ? context.Options : new TemplateOptions(context.Options, fileName);
             ScopeType = modelType ?? context.ScopeType ?? typeof(object);
             OutputProfile = context.OutputProfile;
-            ActivePropLayout = context.ActivePropLayout;
-            SlotParameterType = context.SlotParameterType;
-            RegionFillScope = context.RegionFillScope;
-            ResolvedRegionLayouts = refusalFragment
-                ? new Dictionary<string, RegionLayout>()
+            ActivePropLayout = partialDocument ? null : context.ActivePropLayout;
+            SlotParameterType = partialDocument ? null : context.SlotParameterType;
+            RegionFillScope = partialDocument ? null : context.RegionFillScope;
+            ResolvedRegionLayouts = independentDocument
+                ? new Dictionary<ParseContext, RegionLayout>()
                 : context.ResolvedRegionLayouts;
-            ScopeMap = refusalFragment ? null : context.ScopeMap;
+            // File-backed children have their own offset space. Recording their body spans
+            // in the parent would change completions at unrelated offsets in the open document.
+            ScopeMap = refusalFragment || (context.Analysis != null && fileName != null) ? null : context.ScopeMap;
+            ActivePartials = context.ActivePartials;
+            Analysis = context.Analysis;
             _csharpContext = context._csharpContext;
             _memberAccessors = context.MemberAccessors;
         }
@@ -240,8 +263,8 @@ namespace Heddle.Runtime {
             CompileErrors = new List<HeddleCompileError>();
             CompileWarnings = new List<HeddleCompileWarning>();
             CompiledItems = new Dictionary<OutputItem, CompiledElement>();
-            ResolvedPropLayouts = new Dictionary<string, PropLayout>();
-            ResolvedRegionLayouts = new Dictionary<string, RegionLayout>();
+            ResolvedPropLayouts = new Dictionary<object, PropLayout>();
+            ResolvedRegionLayouts = new Dictionary<ParseContext, RegionLayout>();
             ScopeMap = Options.ProvideLanguageFeatures ? new ScopeMap() : null;
             _csharpContext = new CSharpContext();
         }
@@ -257,8 +280,8 @@ namespace Heddle.Runtime {
             CompileErrors = new List<HeddleCompileError>();
             CompileWarnings = new List<HeddleCompileWarning>();
             CompiledItems = new Dictionary<OutputItem, CompiledElement>();
-            ResolvedPropLayouts = new Dictionary<string, PropLayout>();
-            ResolvedRegionLayouts = new Dictionary<string, RegionLayout>();
+            ResolvedPropLayouts = new Dictionary<object, PropLayout>();
+            ResolvedRegionLayouts = new Dictionary<ParseContext, RegionLayout>();
             ScopeMap = Options.ProvideLanguageFeatures ? new ScopeMap() : null;
             _csharpContext = new CSharpContext();
         }
@@ -329,6 +352,10 @@ namespace Heddle.Runtime {
         }
 
         public ExType RootScopeType { get; internal set; }
+
+        // A directive pins the model even if it resolves to the same type the host supplied.
+        // A nested body's declaration belongs to its own context.
+        internal bool HasModelDirective { get; set; }
 
         public virtual void AddDelayedCompileTemplate(CompileScope compileScope, ParseContext parserContext, IExtension forExtension)
         {

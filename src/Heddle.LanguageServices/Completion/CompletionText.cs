@@ -1,7 +1,11 @@
+using Antlr4.Runtime;
+using Heddle.Language;
 using System.Text;
 
 namespace Heddle.LanguageServices.Completion
 {
+    internal readonly record struct Cursor(int Start, int Length, bool Callable, bool HasColon, bool AllowsModel);
+
     /// <summary>
     /// Repairs incomplete constructs by inserting a placeholder and closing unclosed parens,
     /// so the enclosing scope remains compilable. Offset is preserved for context detection.
@@ -10,55 +14,133 @@ namespace Heddle.LanguageServices.Completion
     {
         internal const string Placeholder = "_hcp_";
 
-        internal static (string text, int offset) Repair(string text, int offset)
+        // Replace the entire identifier being edited in the temporary buffer.
+        // Using its start for both requests keeps partially typed props, functions
+        // and member paths in the same scope as a request on an empty identifier.
+        internal static string Repair(string text, int offset, bool forCall, out Cursor cursor)
         {
-            if (text == null)
-                return (string.Empty, 0);
-            if (offset < 0) offset = 0;
-            if (offset > text.Length) offset = text.Length;
-
-            // Dangling region-override breaks parse and drops definitions; add placeholder fill to keep definitions visible.
-            int wordStart = offset;
-            while (wordStart > 0 && IsWordChar(text[wordStart - 1]))
-                wordStart--;
-            if (wordStart > 0 && text[wordStart - 1] == '<' && PrecededByOverrideAnchor(text, wordStart - 1))
+            offset = System.Math.Clamp(offset, 0, text.Length);
+            cursor = default;
+            // Inserting a marker inside a Unicode escape would split a single
+            // identifier into several tokens. Locate that token before editing.
+            if (text.IndexOf('\\', 0, offset) >= 0)
             {
-                int after = offset;
-                while (after < text.Length && (text[after] == ' ' || text[after] == '\t'))
-                    after++;
-                char next = after < text.Length ? text[after] : '\0';
-                if (next == '%' || next == '}' || next == '\r' || next == '\n' || next == '\0')
-                    return (text.Substring(0, offset) + "_hcp_:_hcp_>{{x}}" + text.Substring(offset), offset);
+                var original = new HeddleLexer(new AntlrInputStream(text));
+                original.RemoveErrorListeners();
+                try
+                {
+                    for (var token = original.NextToken(); token.Type != TokenConstants.EOF; token = original.NextToken())
+                    {
+                        if (token.StartIndex >= offset)
+                            break;
+                        if (token.Type == HeddleLexer.ID && offset < token.StartIndex + token.Text.TrimEnd().Length)
+                        {
+                            offset = token.StartIndex;
+                            break;
+                        }
+                    }
+                }
+                catch (System.InvalidOperationException)
+                {
+                    return null;
+                }
             }
-
-            int bodyStart = InnermostBodyStart(text, offset);
-            int depth = 0;
-            for (int i = bodyStart; i < offset; i++)
+            var lexer = new HeddleLexer(new AntlrInputStream(text.Insert(offset, Placeholder)));
+            lexer.RemoveErrorListeners();
+            int last = 0, depth = 0;
+            try
             {
-                if (text[i] == '(') depth++;
-                else if (text[i] == ')') depth--;
+                for (var token = lexer.NextToken(); token.Type != TokenConstants.EOF; token = lexer.NextToken())
+                {
+                    if (token.Channel != TokenConstants.DefaultChannel || token.Type == HeddleLexer.WS)
+                        continue;
+                    if (token.StartIndex <= offset && token.StopIndex >= offset + Placeholder.Length - 1 &&
+                        token.Type == HeddleLexer.ID)
+                    {
+                        // DEF and DEF_PROPS also use ID and parentheses. Their type
+                        // names and defaults cannot accept expression or call edits.
+                        if (lexer.CurrentMode is not (HeddleLexer.CALL or HeddleLexer.OUT_MODE))
+                            return null;
+                        int start = token.StartIndex;
+                        int end = start + token.Text.TrimEnd().Length - Placeholder.Length;
+                        // A colon can separate calls at any depth. Only accept this
+                        // interpretation if the parser actually binds the marker as a call.
+                        bool callable = last is HeddleLexer.OUT or HeddleLexer.DEF_OUT or HeddleLexer.DELIM;
+                        bool argument = last is HeddleLexer.OUT_PARAMSTART or HeddleLexer.COMMA;
+                        if (forCall && !callable && !argument)
+                            return null;
+                        string insert = !forCall ? string.Empty : callable ? "()" : ": 0";
+                        var repaired = RepairSuffix(text, start, end, lexer, depth, insert, ref callable, out bool hasColon);
+                        cursor = new Cursor(start, end - start, callable, hasColon,
+                            !callable && last == HeddleLexer.OUT_PARAMSTART && !hasColon);
+                        return repaired;
+                    }
+                    if (token.Type == HeddleLexer.OUT_PARAMSTART) depth++;
+                    if (token.Type == HeddleLexer.OUT_PARAMEND && depth > 0) depth--;
+                    last = token.Type;
+                }
             }
-
-            if (depth < 0) depth = 0;
-
-            // Discount any closing parens the cursor already sits in front of.
-            int t = offset;
-            while (t < text.Length && (text[t] == ' ' || text[t] == '\t'))
-                t++;
-            int trailing = 0;
-            while (t < text.Length && text[t] == ')' && trailing < depth)
+            catch (System.InvalidOperationException)
             {
-                trailing++;
-                t++;
+                // Incomplete lexer modes cannot establish an insertion position.
             }
+            return null;
+        }
 
-            int need = depth - trailing;
-            var insert = new StringBuilder(NamedArgumentBody(text, offset, depth));
-            for (int i = 0; i < need; i++)
-                insert.Append(')');
-
-            var repaired = text.Substring(0, offset) + insert + text.Substring(offset);
-            return (repaired + BodyClosers(repaired), offset);
+        // Keep later arguments inside their original call so their names are
+        // excluded from suggestions. Only synthesize parentheses still missing
+        // at the end of the call or at the boundary of an unfinished body.
+        private static string RepairSuffix(string text, int start, int end, HeddleLexer lexer,
+            int depth, string insert, ref bool callable, out bool hasColon)
+        {
+            hasColon = false;
+            int closeAt = text.Length;
+            int missingValue = -1;
+            bool afterColon = false;
+            bool first = true;
+            while (first || depth > 0)
+            {
+                var token = lexer.NextToken();
+                if (token.Type == TokenConstants.EOF)
+                    break;
+                if (token.Channel != TokenConstants.DefaultChannel || token.Type == HeddleLexer.WS)
+                    continue;
+                if (afterColon)
+                {
+                    if (token.Type is not (HeddleLexer.OUT_PARAMEND or HeddleLexer.COMMA or HeddleLexer.CALL_UNKNOWN))
+                        missingValue = -1;
+                    afterColon = false;
+                }
+                if (first)
+                {
+                    hasColon = insert == ": 0" && token.Type == HeddleLexer.DELIM;
+                    if (hasColon)
+                    {
+                        afterColon = true;
+                        missingValue = token.StopIndex + 1 - Placeholder.Length;
+                    }
+                    if (insert.Length != 0 && token.Type == HeddleLexer.OUT_PARAMSTART)
+                        callable = true;
+                    if ((callable && token.Type == HeddleLexer.OUT_PARAMSTART) || hasColon)
+                        insert = string.Empty;
+                    if (insert == ": 0" && token.Type == HeddleLexer.ID)
+                        insert += ", ";
+                    first = false;
+                }
+                if (token.Type == HeddleLexer.CALL_UNKNOWN)
+                {
+                    closeAt = token.StartIndex - Placeholder.Length;
+                    break;
+                }
+                if (token.Type == HeddleLexer.OUT_PARAMSTART) depth++;
+                if (token.Type == HeddleLexer.OUT_PARAMEND && depth > 0) depth--;
+            }
+            var suffix = text.Substring(end, closeAt - end);
+            if (missingValue >= 0)
+                suffix = suffix.Insert(missingValue - end, "0");
+            var repaired = text.Substring(0, start) + Placeholder + insert + suffix +
+                new string(')', depth) + text.Substring(closeAt);
+            return repaired + BodyClosers(repaired);
         }
 
         /// <summary>The closing braces of every body still open at the end of the text — a body is open for as
@@ -97,98 +179,89 @@ namespace Heddle.LanguageServices.Completion
             return closers.ToString();
         }
 
-        /// <summary>
-        /// Chooses the placeholder body: a bare identifier for an expression position, or a valid named argument
-        /// (<c>_hcp_: 0</c>) when the cursor sits at a named-argument boundary of a named call — a trailing bare
-        /// positional after named args would not parse and would drop every definition from the analysis.
-        /// </summary>
-        private static string NamedArgumentBody(string text, int offset, int depth)
+        // Use the grammar's identifier token (including escapes) and hidden trivia.
+        // The editor and LSP must both apply ranges from the original buffer.
+        internal static RegionEdit? FindRegionEdit(string text, int offset)
         {
-            if (depth <= 0)
-                return Placeholder;
-
-            // Find the innermost enclosing '(' and the call name before it.
-            int d = 0, open = -1;
-            for (int i = offset - 1; i >= 0; i--)
+            if (offset <= 0 || offset > text.Length || text.LastIndexOf('<', offset - 1) < 0)
+                return null;
+            var lexer = new HeddleLexer(new AntlrInputStream(text));
+            lexer.RemoveErrorListeners();
+            bool inComment = false;
+            try
             {
-                char c = text[i];
-                if (c == '{' || c == '}') break;
-                if (c == ')') d++;
-                else if (c == '(')
+                IToken Next()
                 {
-                    if (d == 0) { open = i; break; }
-                    d--;
+                    IToken token;
+                    do
+                    {
+                        token = lexer.NextToken();
+                        if (token.Type == HeddleLexer.DEF_COMMENT && offset >= token.StartIndex && offset <= token.StopIndex)
+                            inComment = true;
+                    }
+                    while (token.Channel != TokenConstants.DefaultChannel && token.Type != TokenConstants.EOF);
+                    return token;
+                }
+
+                var token = Next();
+                while (token.Type != TokenConstants.EOF && token.StartIndex < offset)
+                {
+                    if (token.Type != HeddleLexer.DEF_STARTNAME)
+                    {
+                        token = Next();
+                        continue;
+                    }
+
+                    token = Next();
+                    bool hasName = token.Type == HeddleLexer.ID;
+                    int start = hasName ? token.StartIndex : offset;
+                    int length = hasName ? token.Text.TrimEnd().Length : 0;
+                    if (hasName)
+                        token = Next();
+                    if (inComment || offset < start || offset > start + length || token.StartIndex < offset)
+                        continue;
+
+                    if (token.Type == HeddleLexer.DELIM)
+                    {
+                        int afterColon = token.StopIndex + 1;
+                        var name = Next();
+                        return name.Type == HeddleLexer.ID
+                            ? new RegionEdit(start, length, name.StartIndex, name.Text.TrimEnd().Length)
+                            : new RegionEdit(start, length, afterColon, 0);
+                    }
+                    if (token.Type == HeddleLexer.DEF_ENDNAME || token.Type == HeddleLexer.DEF_CLOSE ||
+                        token.Type == TokenConstants.EOF)
+                        return new RegionEdit(start, length, null, 0);
                 }
             }
-
-            if (open <= 0)
-                return Placeholder;
-
-            int nameStart = open;
-            while (nameStart > 0 && (char.IsLetterOrDigit(text[nameStart - 1]) || text[nameStart - 1] == '_'))
-                nameStart--;
-            bool named = nameStart < open && nameStart > 0 && text[nameStart - 1] == '@';
-            if (!named)
-                return Placeholder; // '@(' expression position
-
-            var region = text.Substring(open + 1, offset - open - 1);
-            bool argBoundary = HasComma(region) || HasNamedArg(region);
-            return argBoundary ? Placeholder + ": 0" : Placeholder;
-        }
-
-        private static bool HasComma(string region)
-        {
-            return region.IndexOf(',') >= 0;
-        }
-
-        private static bool HasNamedArg(string region)
-        {
-            for (int i = 0; i < region.Length; i++)
+            catch (System.InvalidOperationException)
             {
-                if (region[i] != ':')
-                    continue;
-                int j = i - 1;
-                while (j >= 0 && region[j] == ' ') j--;
-                if (j >= 0 && (char.IsLetterOrDigit(region[j]) || region[j] == '_'))
-                    return true;
+                // Incomplete documents can end with an unmatched lexer mode.
             }
-
-            return false;
+            return null;
         }
 
-        private static int InnermostBodyStart(string text, int offset)
+        internal static string RepairRegion(string text, RegionEdit edit)
         {
-            var stack = new System.Collections.Generic.Stack<int>();
-            for (int i = 0; i + 1 < offset; i++)
+            // Recover a complete fill in the analysis copy even if either name
+            // is missing or they temporarily differ. Preserve the unedited suffix.
+            string name = Placeholder + edit.Start;
+            int end = edit.BaseStart is int second ? second + edit.BaseLength : edit.Start + edit.Length;
+            int next = end;
+            while (next < text.Length)
             {
-                if (text[i] == '{' && text[i + 1] == '{')
-                {
-                    stack.Push(i + 2);
-                    i++;
-                }
-                else if (text[i] == '}' && text[i + 1] == '}')
-                {
-                    if (stack.Count > 0) stack.Pop();
-                    i++;
-                }
+                if (char.IsWhiteSpace(text[next])) { next++; continue; }
+                if (text[next] != '@' || next + 1 >= text.Length || text[next + 1] != '*')
+                    break;
+                int close = text.IndexOf("*@", next + 2, System.StringComparison.Ordinal);
+                if (close < 0) break;
+                next = close + 2;
             }
-
-            return stack.Count > 0 ? stack.Peek() : 0;
-        }
-
-        private static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
-
-        /// <summary>True when the '&lt;' at <paramref name="ltIndex"/> sits at an override-anchor
-        /// position of a definition block — directly after '@%' (the block open) or '}}' (a previous override's
-        /// body close), whitespace allowed — so plain HTML tags in body text never trigger the repair.</summary>
-        internal static bool PrecededByOverrideAnchor(string text, int ltIndex)
-        {
-            int p = ltIndex - 1;
-            while (p >= 0 && char.IsWhiteSpace(text[p]))
-                p--;
-            if (p < 1)
-                return false;
-            return (text[p] == '%' && text[p - 1] == '@') || (text[p] == '}' && text[p - 1] == '}');
+            string tail = next < text.Length && text[next] == '>' ? text.Substring(end)
+                : next < text.Length && text[next] == '%' ? ">{{x}}" + text.Substring(end)
+                : ">{{x}}%@" + text.Substring(end);
+            string repaired = text.Substring(0, edit.Start) + name + ":" + name + tail;
+            return repaired + BodyClosers(repaired);
         }
     }
 }

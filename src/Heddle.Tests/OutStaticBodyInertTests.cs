@@ -27,6 +27,22 @@ namespace Heddle.Tests
         }
 
         [Fact]
+        public void LoopIndicesRetainNumericTypingAsAnArgument()
+        {
+            Assert.Equal("000102", Render("@for(3){{@int(out()){{D2}}}}", typeof(object), null));
+        }
+
+        [Fact]
+        public void LoopIndicesSurviveCallerContent()
+        {
+            const string loop = "@for(3){{@out()}}";
+            var direct = Render(loop, typeof(object), null);
+            Assert.Equal("012", direct);
+            Assert.Equal(direct, Render("@% <box>{{@out()}} :: object %@\n@box(this){{" + loop + "}}",
+                typeof(object), null).Trim());
+        }
+
+        [Fact]
         public void ForIndexWithStaticBody_EmitsIndexOnly_NotIndexPlusBody()
         {
             Assert.Equal("[0][1][2]",

@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using Heddle.Data;
@@ -67,13 +68,9 @@ namespace Heddle.Samples.Codegen
         // hashes) left out — the golden pins the STABLE shape of the generated code (a reviewed spec artifact).
         private static string SanitizedEntryPoint()
         {
-            // The build host emits one Heddle.CompiledForm.g.cs under obj/ (artifact class plus one
-            // typed entry class per template).
-            var searchRoot = SampleCapture.SampleRoot();
-            var file = Directory.EnumerateFiles(searchRoot, "Heddle.CompiledForm.g.cs", SearchOption.AllDirectories)
-                .OrderBy(f => f, StringComparer.Ordinal).FirstOrDefault();
-            if (file == null)
-                return "// generated entry point not found on disk\n";
+            var relativePath = typeof(Program).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+                .Single(attribute => attribute.Key == "HeddleGeneratedSource").Value;
+            var file = Path.Combine(SampleCapture.SampleRoot(), relativePath);
             var source = File.ReadAllText(file).Replace("\r\n", "\n");
             // Mask the engine version and every content digest so the golden is stable across builds.
             source = Regex.Replace(source, @"\b\d+\.\d+\.\d+\b", "<version>");

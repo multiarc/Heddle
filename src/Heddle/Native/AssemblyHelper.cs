@@ -25,8 +25,9 @@ namespace Heddle.Native
 
         private static readonly List<Assembly> Assemblies = new List<Assembly>();
 
+        // Two workspaces can load separate copies of one identity. Keep both registrations in order
+        // so the next copy can supply the name when the current one is unloaded.
         private static readonly List<Assembly> ModelAssemblies = new List<Assembly>();
-        private static readonly List<AssemblyName> ModelNames = new List<AssemblyName>();
 
         /// <summary>
         /// The observed and registered assemblies. Callers that enumerate must hold the returned list's monitor.
@@ -264,13 +265,15 @@ namespace Heddle.Native
                         continue;
                     var name = assembly.GetName();
                     if (!AssemblyCache.TryAdd(name, assembly))
+                    {
+                        if (trackForUnregister && ModelAssemblies.Contains(AssemblyCache[name]) &&
+                            !ModelAssemblies.Contains(assembly))
+                            ModelAssemblies.Add(assembly);
                         continue;
+                    }
                     Assemblies.Add(assembly);
                     if (trackForUnregister)
-                    {
                         ModelAssemblies.Add(assembly);
-                        ModelNames.Add(name);
-                    }
 
                     Interlocked.Increment(ref _generation);
                 }
@@ -286,16 +289,57 @@ namespace Heddle.Native
         /// assembly loaded while a caller still has it (see <see cref="RoslynReferenceProvider"/>), so the context
         /// goes once the last compilation using it does.
         /// </summary>
-        public static void UnregisterModelAssemblies()
+        public static void UnregisterModelAssemblies() => UpdateModelAssemblies(null, Array.Empty<Assembly>());
+
+        /// <summary>Replaces one workspace's images in a single publication. An empty replacement
+        /// withdraws them. The first registration of each identity still wins across workspaces.</summary>
+        internal static void ReplaceWorkspaceModels(IReadOnlyList<Assembly> previous, IReadOnlyList<Assembly> current)
         {
+            if (previous.Count != 0)
+                UpdateModelAssemblies(new HashSet<Assembly>(previous), current);
+            else if (current.Count != 0)
+                RegisterModelAssemblies(current);
+        }
+
+        private static void UpdateModelAssemblies(HashSet<Assembly> previous, IReadOnlyList<Assembly> current)
+        {
+            var replacements = new Dictionary<AssemblyName, Assembly>(AssemblyNameEqualityComparer.Instance);
+            foreach (var image in current)
+                replacements[image.GetName()] = image;
+
             lock (Assemblies)
             {
+                for (int i = ModelAssemblies.Count - 1; i >= 0; i--)
+                {
+                    var assembly = ModelAssemblies[i];
+                    if (previous != null && !previous.Contains(assembly))
+                        continue;
+                    var name = assembly.GetName();
+                    // Keep the position of both the visible image and any waiting copies.
+                    // Removing and appending would hand the name to the next workspace on reload.
+                    if (replacements.TryGetValue(name, out var replacement))
+                    {
+                        ModelAssemblies[i] = replacement;
+                        int index = Assemblies.IndexOf(assembly);
+                        if (index >= 0)
+                        {
+                            Assemblies[index] = replacement;
+                            AssemblyCache[name] = replacement;
+                        }
+                        replacements.Remove(name);
+                        continue;
+                    }
+                    ModelAssemblies.RemoveAt(i);
+                    if (Assemblies.Remove(assembly))
+                        AssemblyCache.TryRemove(name, out _);
+                }
+
+                // Only an identity whose winning registration just left can be free here.
                 foreach (var assembly in ModelAssemblies)
-                    Assemblies.Remove(assembly);
-                foreach (var name in ModelNames)
-                    AssemblyCache.TryRemove(name, out _);
-                ModelAssemblies.Clear();
-                ModelNames.Clear();
+                    if (AssemblyCache.TryAdd(assembly.GetName(), assembly))
+                        Assemblies.Add(assembly);
+                if (replacements.Count != 0)
+                    AddAssemblies(replacements.Values.ToArray(), trackForUnregister: true);
                 InvalidateObservation();
 
                 // The bump and the cache's retarget are one expression on purpose. As two statements they were an

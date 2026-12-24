@@ -41,6 +41,10 @@ namespace Heddle.Demo.Wasm
         public string Kind { get; set; }
         public string Detail { get; set; }
         public string InsertText { get; set; }
+        public int? ReplaceStart { get; set; }
+        public int? ReplaceLength { get; set; }
+        public int? BaseStart { get; set; }
+        public int? BaseLength { get; set; }
     }
 
     public sealed class CompleteResult

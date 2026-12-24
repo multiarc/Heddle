@@ -26,9 +26,7 @@ namespace Heddle.Tests
             var template = CompileFixture("shaper-clamp-overshoot");
             Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
 
-            var document = (RuntimeDocument) typeof(HeddleTemplate)
-                .GetField("_runtimeDocument", BindingFlags.NonPublic | BindingFlags.Instance)
-                .GetValue(template);
+            var document = template.CurrentDocument;
 
             // The pinned literal for this shape.
             Assert.Equal("X\n", document.Document);

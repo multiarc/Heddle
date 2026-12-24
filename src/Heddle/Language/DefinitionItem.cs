@@ -79,6 +79,9 @@ namespace Heddle.Language {
             ModelType = item.ModelType;
             PropDeclarations = item.PropDeclarations;
             SlotTypeName = item.SlotTypeName;
+            // The component's child declarations belong to its replacement body. The
+            // previous body and its own region table survive on BaseDefinition.
+            Regions = item.Regions;
         }
 
         /// <summary>
@@ -182,6 +185,24 @@ namespace Heddle.Language {
                     RememberState();
                     System.Threading.Volatile.Write(ref _context, value);
                     System.Threading.Volatile.Write(ref _deferredContext, null);
+                }
+            }
+        }
+
+        // Resolving layout identity must not materialize an isolated copy of
+        // every visible definition just to record the document's parse facts.
+        internal ParseContext BodyOrigin
+        {
+            get
+            {
+                lock (ParseContext.SharedLock)
+                {
+                    if (_context != null)
+                        return _context.OriginIdentity;
+                    var deferred = _deferredContext;
+                    while (deferred.Origin != null)
+                        deferred = deferred.Origin;
+                    return deferred.Source.OriginIdentity;
                 }
             }
         }

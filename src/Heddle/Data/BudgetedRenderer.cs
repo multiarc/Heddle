@@ -56,6 +56,22 @@ namespace Heddle.Data
             }
         }
 
+        private BudgetedRenderer(IScopeRenderer sink, BudgetedRenderer parent)
+        {
+            _inner = sink;
+            _encoder = parent._encoder;
+            _maxChars = parent._maxChars;
+            _hasCharBudget = parent._hasCharBudget;
+            _maxOps = parent._maxOps;
+            _hasOpBudget = parent._hasOpBudget;
+            _hasTimeBudget = parent._hasTimeBudget;
+            _startTimestamp = parent._startTimestamp;
+            _deadlineTimestamp = parent._deadlineTimestamp;
+            _timeLimitMs = parent._timeLimitMs;
+        }
+
+        IScopeRenderer IBudgetProbe.ForValue(IScopeRenderer sink) => new BudgetedRenderer(sink, this);
+
         TextEncoder IEncoderCarrier.Encoder => _encoder;
 
         public void Render(string data)

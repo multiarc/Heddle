@@ -3,6 +3,8 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using Heddle.Data;
+using Heddle.Precompiled;
 using Heddle.Precompiled.CompiledForm;
 using Heddle.Tool;
 using Heddle.Tool.Compile;
@@ -70,6 +72,27 @@ namespace Heddle.Tool.Tests
         {
             var result = Run("compile", "--artifact-out", Out("form.bin"));
             Assert.Equal(2, result.Exit);
+        }
+
+        [Theory]
+        [InlineData("@")]
+        [InlineData("@  ")]
+        public void MissingResponseFilePathIsExitTwo(string token)
+        {
+            var result = Run("compile", token);
+            Assert.Equal(2, result.Exit);
+            Assert.Contains("response file path", result.Stderr);
+        }
+
+        [Theory]
+        [InlineData("--root")]
+        [InlineData("")]
+        [InlineData("  ")]
+        public void MissingCompileOptionValueIsExitTwo(string token)
+        {
+            var result = Run("compile", "--project", token);
+            Assert.Equal(2, result.Exit);
+            Assert.Contains("Missing value for option '--project'", result.Stderr);
         }
 
         [Fact]
@@ -229,6 +252,190 @@ namespace Heddle.Tool.Tests
         }
 
         [Fact]
+        public void CommentCannotSelectTheAmbientModelOrWrapperParameter()
+        {
+            string key = "comment-" + Guid.NewGuid().ToString("N") + ".heddle";
+            string template = WriteTemplate(key, "@* @model(){{System.String}} *@OK");
+            string rsp = WriteRsp("--project", Project(), "--root", _dir,
+                "--template", template + "||||",
+                "--artifact-out", Out("form.bin"), "--source-out", Out("gen.g.cs"),
+                "--stamp", Out("stamp.txt"));
+            var result = Run("compile", "@" + rsp);
+            Assert.True(result.Exit == 0, result.Stdout + result.Stderr);
+            Assert.Contains("Generate(object model", File.ReadAllText(Out("gen.g.cs")));
+            var assembly = RegisterHostImage(File.ReadAllBytes(Out("form.bin")));
+            Assert.True(PrecompiledTemplates.TryGet(key, out var entry));
+            Assert.True(entry.ModelTypeIsAmbient);
+            Assert.True(entry.IsDynamic);
+            using var bound = PrecompiledTemplates.BindTyped(assembly, key, typeof(object));
+            Assert.Equal("OK", bound.Generate(42));
+        }
+
+        [Theory]
+        [InlineData("@* @model(){{Gone.Type}} *@")]
+        [InlineData("@@model(){{Gone.Type}}")]
+        [InlineData("@{ @model(){{Gone.Type}} }@")]
+        [InlineData("@: @model(){{Gone.Type}}")]
+        [InlineData("@(\"@model(){{Gone.Type}}\")")]
+        [InlineData("@if(true){{@model(){{Gone.Type}}}}")]
+        [InlineData("@%<card>{{@model(){{Gone.Type}}}} :: object%@")]
+        public void ProbeReadsOnlyDocumentLevelModelDirectives(string prefix)
+        {
+            Assert.Null(Probe.ReadDirectives(prefix).Model);
+            var parsed = Probe.ReadDirectives(prefix +
+                "\n@* @using(){{Unrelated}} *@\n@using(){{System.Collections.Generic}}\n@model(){{List<System.String>}}");
+            Assert.Equal("List<System.String>", parsed.Model);
+            Assert.Equal("System.Collections.Generic", Assert.Single(parsed.Usings));
+        }
+
+        [Theory]
+        [InlineData("@ model(){{@{System.String}@}}")]
+        [InlineData("@model(){{Sys@{tem.Str}@ing}}")]
+        [InlineData("@model(){{System.@* hidden *@String}}")]
+        public void ProbeAndCompileUseTheLiteralContentsOfModelBodies(string directive)
+        {
+            string key = "raw-" + Guid.NewGuid().ToString("N") + ".heddle";
+            string text = directive + "OK";
+            Assert.Equal("System.String", Probe.ReadDirectives(text).Model);
+            var parsed = Probe.ReadDirectives("@using(){{System.@{Collections}@.Generic}}");
+            Assert.Equal("System.Collections.Generic", Assert.Single(parsed.Usings));
+            using var runtime = new HeddleTemplate(text);
+            Assert.True(runtime.Compiled, runtime.CompileResult.ToString());
+            string rsp = WriteRsp("--project", Project(), "--root", _dir,
+                "--template", WriteTemplate(key, text) + "||||",
+                "--artifact-out", Out("form.bin"), "--source-out", Out("gen.g.cs"),
+                "--stamp", Out("stamp.txt"));
+            var result = Run("compile", "@" + rsp);
+            Assert.True(result.Exit == 0, result.Stdout + result.Stderr);
+            var assembly = RegisterHostImage(File.ReadAllBytes(Out("form.bin")));
+            using var bound = PrecompiledTemplates.BindTyped(assembly, key, typeof(string));
+            Assert.Equal(runtime.Generate("test"), bound.Generate("test"));
+        }
+
+        [Fact]
+        public void ProbeUsesTheDefinitionsVisibleToTheCallThatOwnsTheBody()
+        {
+            const string definitions = "@%<model>{{@out()}}<using>{{@out()}}%@";
+            var settings = new Heddle.Language.ParserSettings
+            {
+                ImportReader = _ => definitions
+            };
+            const string calls = "@model(){{Gone.Type}}@using(){{Gone.Space}}";
+            foreach (string declaration in new[] { definitions, "@<<{{Library}}" })
+            {
+                var after = Probe.ReadDirectives(declaration + calls, settings);
+                Assert.Null(after.Model);
+                Assert.Empty(after.Usings);
+                var before = Probe.ReadDirectives("@using(){{System}}@model(){{String}}" +
+                    declaration + calls, settings);
+                Assert.Equal("String", before.Model);
+                Assert.Equal("System", Assert.Single(before.Usings));
+            }
+
+            var chained = Probe.ReadDirectives("@other():model(){{Gone.Type}}@other():using(){{Gone.Space}}");
+            Assert.Null(chained.Model);
+            Assert.Empty(chained.Usings);
+            Assert.Equal("System.String", Probe.ReadDirectives("@model():other(){{System.String}}").Model);
+        }
+
+        [Theory]
+        [InlineData("@%<model>{{@out()}}%@ @model(){{Gone.Type}}", "")]
+        [InlineData("@<<{{Library}} @model(){{Gone.Type}}", "@%<model>{{@out()}}%@")]
+        [InlineData("@%<model>{{@out()}}%@ @<<{{Library}}", "@model(){{Gone.Type}}")]
+        [InlineData("@<<{{Library}}", "@<<{{defs.heddle}} @model(){{Gone.Type}}")]
+        public void DefinitionCallerContentIsNotAnAmbientModel(string source, string imported)
+        {
+            string key = "shadow-" + Guid.NewGuid().ToString("N") + ".heddle";
+            string page = WriteTemplate(key, source);
+            string library = WriteTemplate("library.heddle", imported);
+            string definitions = WriteTemplate("defs.heddle", "@%<model>{{@out()}}%@");
+            string project = Project();
+            string probe = WriteRsp("--project", project, "--root", _dir,
+                "--template", page + "||||", "--import-only", library + "||Library",
+                "--import-only", definitions + "||",
+                "--probe", Out("probe.json"));
+            var probed = Run("compile", "@" + probe);
+            Assert.True(probed.Exit == 0, probed.Stdout + probed.Stderr);
+            string json = File.ReadAllText(Out("probe.json"));
+            Assert.Contains("\"model\":\"\"", json);
+            Assert.Contains("\"unresolved\":[]", json);
+
+            string compile = WriteRsp("--project", project, "--root", _dir,
+                "--template", page + "||||", "--import-only", library + "||Library",
+                "--import-only", definitions + "||",
+                "--artifact-out", Out("form.bin"), "--source-out", Out("gen.g.cs"),
+                "--stamp", Out("stamp.txt"));
+            var result = Run("compile", "@" + compile);
+            Assert.True(result.Exit == 0, result.Stdout + result.Stderr);
+            Assert.Contains("Generate(object model", File.ReadAllText(Out("gen.g.cs")));
+            var assembly = RegisterHostImage(File.ReadAllBytes(Out("form.bin")));
+            Assert.True(PrecompiledTemplates.TryGet(key, out var entry));
+            Assert.True(entry.ModelTypeIsAmbient);
+            Assert.True(entry.IsDynamic);
+            using var bound = PrecompiledTemplates.BindTyped(assembly, key, typeof(object));
+            Assert.Contains("Gone.Type", bound.Generate(42));
+        }
+
+        [Fact]
+        public void LaterImportDoesNotHideAnEarlierModelDirective()
+        {
+            string page = WriteTemplate("page.heddle",
+                "@model(){{Required.Type}}@<<{{defs.heddle}}@model(){{Gone.Type}}");
+            WriteTemplate("defs.heddle", "@%<model>{{@out()}}%@");
+            string probe = WriteRsp("--project", Project(), "--root", _dir,
+                "--template", page + "||||", "--probe", Out("probe.json"));
+            Assert.Equal(0, Run("compile", "@" + probe).Exit);
+            Assert.Contains("\"unresolved\":[\"Required.Type\"]", File.ReadAllText(Out("probe.json")));
+            string compile = WriteRsp("--project", Project(), "--root", _dir,
+                "--template", page + "||||",
+                "--artifact-out", Out("form.bin"), "--source-out", Out("gen.g.cs"),
+                "--stamp", Out("stamp.txt"));
+            var result = Run("compile", "@" + compile);
+            Assert.Equal(1, result.Exit);
+            Assert.Contains("HED7007", result.Stdout);
+            Assert.Contains("Required.Type", result.Stdout);
+            Assert.DoesNotContain("Gone.Type", result.Stdout);
+        }
+
+        [Fact]
+        public void ProbeStopsAtAnImportCycleAndCompileReportsIt()
+        {
+            string page = WriteTemplate("page.heddle", "@%<model>{{@out()}}%@ @<<{{Library}}");
+            string library = WriteTemplate("library.heddle", "@model(){{Gone.Type}}@<<{{Library.heddle}}");
+            string probe = WriteRsp("--project", Project(), "--root", _dir,
+                "--template", page + "||||", "--import-only", library + "||Library",
+                "--probe", Out("probe.json"));
+            Assert.Equal(0, Run("compile", "@" + probe).Exit);
+            Assert.Contains("\"unresolved\":[]", File.ReadAllText(Out("probe.json")));
+            string compile = WriteRsp("--project", Project(), "--root", _dir,
+                "--template", page + "||||", "--import-only", library + "||Library",
+                "--artifact-out", Out("form.bin"), "--source-out", Out("gen.g.cs"),
+                "--stamp", Out("stamp.txt"));
+            var result = Run("compile", "@" + compile);
+            Assert.Equal(1, result.Exit);
+            Assert.Contains("HED4006", result.Stdout);
+            Assert.DoesNotContain("HED7007", result.Stdout);
+        }
+
+        [Fact]
+        public void ProbeFollowsOnlyParsedImportsIncludingTransitiveLibraries()
+        {
+            string page = WriteTemplate("page.heddle",
+                "@* @<<{{unused.heddle}} @model(){{Gone.Type}} *@\n@<<{{Library}}");
+            string library = WriteTemplate("library.heddle", "@<<{{types.heddle}}");
+            WriteTemplate("types.heddle", "@model(){{Required.Type}}");
+            WriteTemplate("unused.heddle", "@model(){{Unrelated.Type}}");
+            string rsp = WriteRsp("--project", Project(), "--root", _dir,
+                "--template", page + "||||", "--import-only", library + "||Library",
+                "--probe", Out("probe.json"));
+            var result = Run("compile", "@" + rsp);
+            Assert.True(result.Exit == 0, result.Stdout + result.Stderr);
+            string json = File.ReadAllText(Out("probe.json"));
+            Assert.Contains("\"model\":\"\"", json);
+            Assert.Contains("\"unresolved\":[\"Required.Type\"]", json);
+        }
+
+        [Fact]
         public void ProbeWritesStubsAndUnresolved()
         {
             string template = WriteTemplate("p.heddle", "@model(){{No.Such.Type}}\nHello\n");
@@ -257,6 +464,125 @@ namespace Heddle.Tool.Tests
             Assert.Contains("public static class S", stubs);
             Assert.Contains("throw new global::System.InvalidOperationException", stubs);
             Assert.False(File.Exists(Out("stamp.txt")));
+        }
+
+        [Fact]
+        public void ImportedRootModelIsTheModelGuardForTheEmittedRow()
+        {
+            string key = "page-" + Guid.NewGuid().ToString("N") + ".heddle";
+            string template = WriteTemplate(key, "@<<{{types.heddle}}OK");
+            string library = WriteTemplate("types.heddle", "@model(){{System.String}}");
+            string rsp = WriteRsp("--project", Project(), "--root", _dir,
+                "--template", template + "||||", "--import-only", library + "||",
+                "--artifact-out", Out("form.bin"), "--source-out", Out("gen.g.cs"),
+                "--stamp", Out("stamp.txt"));
+            var result = Run("compile", "@" + rsp);
+            Assert.True(result.Exit == 0, result.Stdout + result.Stderr);
+            var assembly = RegisterHostImage(File.ReadAllBytes(Out("form.bin")));
+            Assert.True(PrecompiledTemplates.TryGet(key, out var entry));
+            Assert.False(entry.ModelTypeIsAmbient);
+            Assert.Equal(typeof(string), entry.ModelType);
+            using var bound = PrecompiledTemplates.BindTyped(assembly, key, typeof(string));
+            Assert.Equal("OK", bound.Generate("value"));
+            Assert.Throws<Heddle.Exceptions.TemplateProcessingException>(() => bound.Generate(42));
+        }
+
+        [Theory]
+        [InlineData("", "", true, true)]
+        [InlineData("@* @model(){{Gone.Type}} *@", "", true, true)]
+        [InlineData("@* @model(){{System.String}} *@", "Heddle.Data.TemplateOptions", true, false)]
+        [InlineData("", "dynamic", true, true)]
+        [InlineData("", "Heddle.Data.TemplateOptions", true, false)]
+        [InlineData("@model(){{dynamic}}", "", false, true)]
+        [InlineData("@model(){{Heddle.Data.TemplateOptions}}", "", false, false)]
+        [InlineData("@model(){{Heddle.Data.TemplateOptions}}", "Heddle.Data.TemplateOptions", false, false)]
+        public void RealHostRowsEnforceTheRequestModelOnlyForAmbientTypes(
+            string directive, string metadata, bool ambient, bool dynamicModel)
+        {
+            string key = "ambient-" + Guid.NewGuid().ToString("N") + ".heddle";
+            string template = WriteTemplate(key, directive + (dynamicModel ? "@(Name)" : "@(MaxRecursionCount)"));
+            string rsp = WriteRsp("--project", Project(), "--root", _dir,
+                "--template", template + "|||" + metadata + "|",
+                "--artifact-out", Out("form.bin"), "--source-out", Out("gen.g.cs"),
+                "--stamp", Out("stamp.txt"));
+            var result = Run("compile", "@" + rsp);
+            Assert.True(result.Exit == 0, result.Stdout + result.Stderr);
+            var assembly = RegisterHostImage(File.ReadAllBytes(Out("form.bin")));
+            var options = new TemplateOptions
+            {
+                EnableFileChangeCheck = false,
+                PrecompiledMismatchPolicy = PrecompiledMismatchPolicy.Strict
+            };
+            Type expected = dynamicModel ? typeof(object) : typeof(TemplateOptions);
+            Assert.True(PrecompiledTemplates.TryResolve(key, options, expected, out var entry));
+            Assert.Equal(ambient, entry.ModelTypeIsAmbient);
+            Assert.Equal(dynamicModel, entry.IsDynamic);
+            if (ambient && dynamicModel)
+            {
+                var resolver = new Heddle.Runtime.TemplateResolver(Project());
+                var staticContext = new Heddle.Runtime.CompileContext(options, typeof(object));
+                var error = Assert.Throws<PrecompiledMismatchException>(() =>
+                    resolver.GetTemplate(key, "", out _, staticContext));
+                Assert.Equal(PrecompiledFallbackReason.ModelTypeMismatch, error.Reason);
+                using var implicitObject = resolver.GetTemplate(key, "", out _);
+                Assert.NotNull(implicitObject);
+                Assert.False(implicitObject.CompileResult.Success);
+                Assert.Contains(implicitObject.CompileResult.Errors, e => e.DiagnosticId == "HED0001");
+                var dynamicContext = new Heddle.Runtime.CompileContext(options, ExType.Dynamic);
+                using var resolved = resolver.GetTemplate(key, "", out _, dynamicContext);
+                Assert.Equal("Ada", resolved.Generate(new VerbModel { Name = "Ada" }));
+            }
+            if (ambient)
+            {
+                var error = Assert.Throws<PrecompiledMismatchException>(() =>
+                    PrecompiledTemplates.TryResolve(key, options, typeof(string), out _));
+                Assert.Equal(PrecompiledFallbackReason.ModelTypeMismatch, error.Reason);
+                var typed = Assert.Throws<PrecompiledMismatchException>(() =>
+                    PrecompiledTemplates.BindTyped(assembly, key, typeof(string)));
+                Assert.Equal(PrecompiledFallbackReason.ModelTypeMismatch, typed.Reason);
+                options.PrecompiledMismatchPolicy = PrecompiledMismatchPolicy.Fallback;
+                Assert.False(PrecompiledTemplates.TryResolve(key, options, typeof(string), out _));
+            }
+            else
+                Assert.True(PrecompiledTemplates.TryResolve(key, options, typeof(string), out _));
+
+            var bound = PrecompiledTemplates.BindTyped(assembly, key, expected);
+            if (dynamicModel)
+                Assert.Equal("Ada", bound.Generate(new VerbModel { Name = "Ada" }));
+            else
+                Assert.Equal("17", bound.Generate(new TemplateOptions { MaxRecursionCount = 17 }));
+        }
+
+        [Theory]
+        [InlineData("Banner")]
+        [InlineData("_banner.heddle")]
+        public void EmptyImportOnlyItemsReplayWithoutDeploymentFiles(string spelling)
+        {
+            string banner = WriteTemplate("_banner.heddle", "");
+            string key = "empty-import-" + Guid.NewGuid().ToString("N") + ".heddle";
+            string main = WriteTemplate(key, "@<<{{" + spelling + "}}OK");
+            string rsp = WriteRsp("--project", Project(), "--root", _dir,
+                "--output-profile", "Text", "--template", main + "||||",
+                "--import-only", banner + "||Banner",
+                "--artifact-out", Out("form.bin"), "--source-out", Out("gen.g.cs"),
+                "--stamp", Out("stamp.txt"));
+            Assert.Equal(0, Run("compile", "@" + rsp).Exit);
+            File.Delete(banner);
+            var assembly = RegisterHostImage(File.ReadAllBytes(Out("form.bin")));
+            var saved = PrecompiledTemplates.DefaultOptions;
+            try
+            {
+                PrecompiledTemplates.DefaultOptions = new TemplateOptions("host")
+                {
+                    RootPath = _dir, OutputProfile = OutputProfile.Text, ExpressionMode = ExpressionMode.Native
+                };
+                using var bound = PrecompiledTemplates.BindTyped(assembly, key, typeof(object));
+                Assert.Equal("OK", bound.Generate(null));
+            }
+            finally
+            {
+                PrecompiledTemplates.DefaultOptions = saved;
+            }
         }
 
         [Fact]
@@ -471,6 +797,58 @@ namespace Heddle.Tool.Tests
                 "--artifact-out", Out("form.bin"), "--source-out", Out("gen.g.cs"),
                 "--stamp", Out("stamp.txt"));
             Assert.Equal(0, Run("compile", "@" + rsp).Exit);
+            Assert.Contains("up to date", Run("compile", "@" + rsp).Stdout);
+        }
+
+        [Fact]
+        public void MissingEmptyImportListIsRecreated()
+        {
+            string template = WriteTemplate("page.heddle", "static\n");
+            string imports = Out("disk-imports.txt");
+            string rsp = WriteRsp("--project", Project(), "--root", _dir, "--template", template + "||||",
+                "--artifact-out", Out("form.bin"), "--source-out", Out("gen.g.cs"),
+                "--stamp", Out("stamp.txt"), "--disk-imports", imports);
+            Assert.Equal(0, Run("compile", "@" + rsp).Exit);
+            File.Delete(imports);
+            Assert.Equal(0, Run("compile", "@" + rsp).Exit);
+            Assert.Empty(File.ReadAllLines(imports));
+            Assert.Contains("up to date", Run("compile", "@" + rsp).Stdout);
+        }
+
+        [Theory]
+        [InlineData("form.bin")]
+        [InlineData("gen.g.cs")]
+        [InlineData("disk-imports.txt")]
+        [InlineData("stamp.txt")]
+        public void InterruptedPublicationCannotCertifyMixedOutputsAfterRevert(string blocked)
+        {
+            string template = WriteTemplate("page.heddle", "A\n");
+            string rsp = WriteRsp("--project", Project(), "--root", _dir, "--template", template + "||||",
+                "--artifact-out", Out("form.bin"), "--source-out", Out("gen.g.cs"),
+                "--stamp", Out("stamp.txt"), "--disk-imports", Out("disk-imports.txt"));
+            Assert.Equal(0, Run("compile", "@" + rsp).Exit);
+            byte[] binary = File.ReadAllBytes(Out("form.bin"));
+            string source = File.ReadAllText(Out("gen.g.cs"));
+            byte[] original = File.ReadAllBytes(Out(blocked));
+
+            File.WriteAllText(template, "B\n");
+            File.Delete(Out(blocked));
+            Directory.CreateDirectory(Out(blocked));
+            var failure = Run("compile", "@" + rsp);
+            Assert.Equal(1, failure.Exit);
+            Assert.Contains("error HED7020", failure.Stdout);
+            Assert.False(File.Exists(Out("stamp.txt")));
+            Assert.Empty(Directory.GetFiles(_dir, "*.tmp", SearchOption.AllDirectories));
+
+            Directory.Delete(Out(blocked));
+            if (blocked != "stamp.txt")
+                File.WriteAllBytes(Out(blocked), original);
+            File.WriteAllText(template, "A\n");
+            var retry = Run("compile", "@" + rsp);
+            Assert.Equal(0, retry.Exit);
+            Assert.DoesNotContain("up to date", retry.Stdout);
+            Assert.Equal(binary, File.ReadAllBytes(Out("form.bin")));
+            Assert.Equal(source, File.ReadAllText(Out("gen.g.cs")));
             Assert.Contains("up to date", Run("compile", "@" + rsp).Stdout);
         }
 

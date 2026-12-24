@@ -275,10 +275,8 @@ namespace Heddle.Benchmarks.Dotnet.Gate
         {
             var expected = new (string Id, int NonWhitespaceBytes)[]
             {
-                // composed-page and fragment-heavy were re-pinned at the full-page redesign export from
-                // this harness's own N3b over the regenerated corpus; they MUST be re-confirmed
-                // against the JS reference implementation when the remaining ecosystem ports land.
-                ("composed-page", 39481),
+                // Confirmed with benchmarks/js/src/gate/normalize.mjs on the committed golden files.
+                ("composed-page", 38844),
                 ("trivial-substitution", 319),
                 ("large-loop", 192780),
                 ("mixed-page", 8886),

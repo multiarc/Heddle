@@ -118,7 +118,7 @@ namespace Heddle.Benchmarks.Dotnet.Engines
                 {
                     var writer = new Materialisation.ChecksumTextWriter();
                     bound.Generate(model, writer);
-                    return bound.Generate(model);
+                    return writer.ToString();
                 }
 
                 case HeddleEngine.Sink.Utf8:

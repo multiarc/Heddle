@@ -19,11 +19,9 @@ class Site        { public string Name { get; set; }  public string Host { get; 
 
 > **Inner‑`@` recipes need `ExpressionMode.FullCSharp`.** Several recipes below embed C# inside a
 > directive (`@if(@chained == 0)`, `@if(@!string.IsNullOrEmpty(model.Url))`, `@slug(@chained)`,
-> `@(@root.Site.BuildNumber)`, `@list(@model.Tags.Take(...))`). That is the resolver's default for
-> file templates (`TemplateResolver` compiles Views/Partials with `ExpressionMode.FullCSharp`), so
-> the file‑authoring path works as shown; but `new TemplateOptions()` defaults to
-> `ExpressionMode.Native`, under which inner‑`@` is a compile error — set `FullCSharp` if you compile
-> these directly.
+> `@(@root.Site.BuildNumber)`, `@list(@model.Tags.Take(...))`). Hosted views and partials
+> without a parent context use `FullCSharp`. A partial with a parent inherits the parent's
+> mode. Direct compilation defaults to `Native`, so enable `FullCSharp` for these recipes.
 
 ## Recipes
 

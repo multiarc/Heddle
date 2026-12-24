@@ -1,5 +1,7 @@
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
+using System.Text.Json;
 using Heddle.Precompiled;
 using Xunit;
 
@@ -11,6 +13,117 @@ namespace Heddle.Build.Tests
     public class SurfaceTests
     {
         private const string Template = "Hello, @(Name)!\n";
+
+        [Fact]
+        public void NuGetDiscoveryHonorsProjectUpdatesRemovalsAndOptOut()
+        {
+            using (var fixture = new MsBuildFixture())
+            {
+                // Pack the real task and publish the host from already restored build outputs.
+                // Use a clean staging directory so stale publish files cannot fill a packaging gap.
+                string buildProject = Path.Combine(MsBuildFixture.RepoRoot, "src", "Heddle.Build", "Heddle.Build.csproj");
+                fixture.Dotnet("pack \"" + buildProject + "\" -c " + MsBuildFixture.Configuration +
+                    " --no-build --no-restore -p:PackageVersion=3.0.0-beta.3" +
+                    " -p:_HeddleToolPublishDir=\"" + Path.Combine(fixture.Root, "host") + "/\" -o \"" +
+                    Path.Combine(fixture.Root, "feed") + "\"",
+                    MsBuildFixture.RepoRoot).AssertSuccess("local build package");
+                // Give two packages the very same engine binary to exercise the prerelease lock.
+                foreach (string version in new[] { "3.0.0-beta.2", "3.0.0-beta.3" })
+                {
+                    string path = Path.Combine(fixture.Root, "feed", "Heddle." + version + ".nupkg");
+                    using var package = ZipFile.Open(path, ZipArchiveMode.Create);
+                    package.CreateEntryFromFile(typeof(HeddleTemplate).Assembly.Location, "lib/net10.0/Heddle.dll");
+                    using var manifest = new StreamWriter(package.CreateEntry("Heddle.nuspec").Open());
+                    manifest.Write("<package><metadata><id>Heddle</id><version>" + version + "</version>" +
+                        "<authors>Fixture</authors><description>Version fixture</description></metadata></package>");
+                }
+                string config = fixture.Write("NuGet.Config", """
+                    <configuration>
+                      <packageSources>
+                        <clear />
+                        <add key="fixture" value="./feed" />
+                      </packageSources>
+                    </configuration>
+                    """);
+                fixture.Write("app/templates/layout.heddle", "@% <greet>{{Hi}} %@\n");
+                fixture.Write("app/templates/page.heddle", "@<<{{LayoutAlias}}@greet()\n");
+                fixture.Write("app/templates/scratch.heddle", "@(MaxRecursionCount)\n");
+                const string projectXml = """
+                    <Project Sdk="Microsoft.NET.Sdk">
+                      <PropertyGroup>
+                        <TargetFramework>net10.0</TargetFramework>
+                        <DisableImplicitLibraryPacksFolder>true</DisableImplicitLibraryPacksFolder>
+                        <RestorePackagesPath>$(MSBuildProjectDirectory)/../cache</RestorePackagesPath>
+                      </PropertyGroup>
+                      <ItemGroup>
+                        <PackageReference Include="Heddle.Build" Version="3.0.0-beta.3" />
+                        <PackageReference Include="Heddle" Version="3.0.0-beta.3" />
+                        <HeddleTemplate Update="templates/layout.heddle" Name="LayoutAlias" Precompile="false" />
+                        <HeddleTemplate Remove="templates/scratch.heddle" />
+                      </ItemGroup>
+                      <Target Name="RecordHeddlePaths" AfterTargets="_HeddleCompile">
+                        <WriteLinesToFile File="package-paths.txt" Overwrite="true"
+                                          Lines="$(HeddleBuildTasksPath);$(HeddleToolPath)" />
+                      </Target>
+                    </Project>
+                    """;
+                // MsBuildFixture.Build pins repository binaries. This consumer must use only
+                // the task and tool in the restored package, with no inherited NuGet sources.
+                BuildResult BuildConsumer(string xml)
+                {
+                    string project = fixture.Write("app/app.csproj", xml);
+                    return fixture.Dotnet("build app.csproj -c " + MsBuildFixture.Configuration +
+                        " -m:1 -v:m -p:RestoreConfigFile=\"" + config + "\"", Path.GetDirectoryName(project));
+                }
+
+                BuildConsumer(projectXml).AssertSuccess("package default discovery");
+                string assetsPath = Path.Combine(fixture.Root, "app", "obj", "project.assets.json");
+                using (var assets = JsonDocument.Parse(File.ReadAllBytes(assetsPath)))
+                {
+                    var sources = assets.RootElement.GetProperty("project").GetProperty("restore").GetProperty("sources");
+                    string source = Assert.Single(sources.EnumerateObject()).Name;
+                    Assert.Equal(Path.Combine(fixture.Root, "feed"), Path.TrimEndingDirectorySeparator(Path.GetFullPath(source)));
+                }
+
+                string[] paths = File.ReadAllLines(Path.Combine(fixture.Root, "app", "package-paths.txt"));
+                string packageDir = Path.Combine(fixture.Root, "cache", "heddle.build", "3.0.0-beta.3");
+                Assert.Equal(2, paths.Length);
+                Assert.Equal(Path.Combine(packageDir, "tasks", "netstandard2.0", "Heddle.Build.Tasks.dll"),
+                    Path.GetFullPath(paths[0]));
+                Assert.Equal(Path.Combine(packageDir, "tools", "net10.0", "any", "Heddle.Tool.dll"),
+                    Path.GetFullPath(paths[1]));
+                var artifact = Heddle.Precompiled.CompiledForm.CompiledFormReader.Read(File.ReadAllBytes(MsBuildFixture.Artifact(fixture.Root)));
+                Assert.Equal(2, artifact.Templates.Count);
+                Assert.Equal("templates/layout.heddle", artifact.Templates[0].Key);
+                Assert.True(artifact.Templates[0].IsImportOnly);
+                Assert.Equal("templates/page.heddle", artifact.Templates[1].Key);
+                Assert.False(artifact.Templates[1].IsImportOnly);
+                Assert.True(artifact.Templates[1].ModelTypeIsAmbient);
+
+                BuildConsumer(projectXml
+                    .Replace("</PropertyGroup>", "<EnableDefaultHeddleTemplates>false</EnableDefaultHeddleTemplates></PropertyGroup>")
+                    .Replace("<HeddleTemplate Remove=", "<HeddleTemplate ModelType=\"Heddle.Data.TemplateOptions\" Include="))
+                    .AssertSuccess("package explicit inclusion");
+                artifact = Heddle.Precompiled.CompiledForm.CompiledFormReader.Read(File.ReadAllBytes(MsBuildFixture.Artifact(fixture.Root)));
+                Assert.Equal("templates/scratch.heddle", Assert.Single(artifact.Templates).Key);
+                var consumer = MsBuildFixture.BuiltAssembly(Path.Combine(fixture.Root, "app"), "app");
+                PrecompiledTemplates.Register(Assembly.Load(File.ReadAllBytes(consumer)));
+                var strict = new Data.TemplateOptions
+                {
+                    EnableFileChangeCheck = false,
+                    PrecompiledMismatchPolicy = Data.PrecompiledMismatchPolicy.Strict
+                };
+                Assert.True(PrecompiledTemplates.TryResolve("templates/scratch.heddle", strict, typeof(Data.TemplateOptions), out _));
+                var error = Assert.Throws<PrecompiledMismatchException>(() =>
+                    PrecompiledTemplates.TryResolve("templates/scratch.heddle", strict, typeof(object), out _));
+                Assert.Equal(PrecompiledFallbackReason.ModelTypeMismatch, error.Reason);
+
+                var mismatch = BuildConsumer(projectXml.Replace(
+                    "Include=\"Heddle\" Version=\"3.0.0-beta.3\"", "Include=\"Heddle\" Version=\"3.0.0-beta.2\""));
+                Assert.NotEqual(0, mismatch.Exit);
+                Assert.Matches(@"app\.csproj\(1,1\): error HED7035: .*3\.0\.0-beta\.3.*3\.0\.0-beta\.2", mismatch.Output);
+            }
+        }
 
         [Fact]
         public void EveryPropertyAndMetadataChangesTheArtifactOrSource()

@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using Heddle.Language;
 
 namespace Heddle.Tool.Compile
 {
@@ -18,19 +19,27 @@ namespace Heddle.Tool.Compile
         }
 
         internal static void Run(CompileRequest request, IReadOnlyList<TemplateInput> templates,
-            ImageLoadContext images, string generatedNamespace)
+            ImageLoadContext images, string generatedNamespace, ParserSettings settings)
         {
             var stubs = new List<Entry>();
             var unresolved = new List<string>();
             var seenUnresolved = new HashSet<string>(System.StringComparer.Ordinal);
+            void CheckModel(string spelling, ICollection<string> usings)
+            {
+                if (!string.IsNullOrEmpty(spelling) && images.ResolveModelType(spelling, usings) == null &&
+                    seenUnresolved.Add(spelling))
+                    unresolved.Add(spelling);
+            }
+
             foreach (var template in templates)
             {
                 // Import-only rows serve the import map but declare no entry point.
                 if (template.Item.IsImportOnly)
                     continue;
+                var directives = ReadDirectives(template.Text, settings, CheckModel);
                 string spelling = !string.IsNullOrEmpty(template.Item.ModelType)
                     ? template.Item.ModelType
-                    : ScanModelDirective(template.Text);
+                    : directives.Model;
                 var entry = new Entry
                 {
                     Key = template.Key,
@@ -38,22 +47,7 @@ namespace Heddle.Tool.Compile
                     ModelSpelling = spelling ?? string.Empty
                 };
                 stubs.Add(entry);
-                if (!string.IsNullOrEmpty(spelling) &&
-                    images.ResolveModelType(spelling, ScanUsingDirectives(template.Text)) == null &&
-                    seenUnresolved.Add(spelling))
-                    unresolved.Add(spelling);
-            }
-
-            // An import replays the imported text inside the importer, its model directive included: a
-            // compiled template binds whatever model a library it imports declares, whether or not that
-            // library is itself compiled. A library no compiled template reaches binds nothing at build time.
-            foreach (var text in ImportedTexts(request, templates))
-            {
-                string spelling = ScanModelDirective(text);
-                if (!string.IsNullOrEmpty(spelling) &&
-                    images.ResolveModelType(spelling, ScanUsingDirectives(text)) == null &&
-                    seenUnresolved.Add(spelling))
-                    unresolved.Add(spelling);
+                CheckModel(spelling, directives.Usings);
             }
 
             var json = new StringBuilder();
@@ -84,184 +78,50 @@ namespace Heddle.Tool.Compile
             File.WriteAllText(request.Probe, json.ToString(), new UTF8Encoding(false));
         }
 
-        /// <summary>Reads the first <c>@model(){{Spelling}}</c> directive's spelling with balanced
-        /// delimiters (generic spellings nest <c>&lt;&gt;</c> and <c>{{ }}</c> does not nest the
-        /// directive). Returns null when no well-formed directive leads; the real compile — which
-        /// parses directives authoritatively — is the backstop for anything fancier.</summary>
-        internal static string ScanModelDirective(string text)
+        internal sealed class Directives
         {
-            if (string.IsNullOrEmpty(text))
-                return null;
-            int at = 0;
-            while (true)
-            {
-                at = text.IndexOf("@model", at, System.StringComparison.Ordinal);
-                if (at < 0)
-                    return null;
-                int i = at + "@model".Length;
-                i = SkipWhitespace(text, i);
-                if (i < text.Length && text[i] == '(')
-                {
-                    int close = MatchBalanced(text, i, '(', ')');
-                    if (close > i)
-                    {
-                        int j = SkipWhitespace(text, close + 1);
-                        if (j + 1 < text.Length && text[j] == '{' && text[j + 1] == '{')
-                        {
-                            int end = text.IndexOf("}}", j + 2, System.StringComparison.Ordinal);
-                            if (end > j)
-                            {
-                                string spelling = text.Substring(j + 2, end - j - 2).Trim();
-                                return spelling.Length == 0 ? null : spelling;
-                            }
-                        }
-                    }
-                }
-
-                at += "@model".Length;
-            }
+            internal string Model;
+            internal readonly List<string> Usings = new List<string>();
         }
 
-        /// <summary>The text of everything the compiled templates import, transitively — item rows by key or
-        /// registered name, then the template root on disk, as the compile itself resolves a spelling.</summary>
-        private static List<string> ImportedTexts(CompileRequest request, IReadOnlyList<TemplateInput> templates)
+        /// <summary>Expand imports in place so every chain has the definitions visible when it
+        /// was parsed. Only an entry-file model supplies its design-time stub. Imported models
+        /// still participate in deciding whether the intermediate model compile is needed.</summary>
+        internal static Directives ReadDirectives(string text, ParserSettings settings = null,
+            System.Action<string, ICollection<string>> importedModel = null)
         {
-            var byName = new Dictionary<string, TemplateInput>(System.StringComparer.Ordinal);
-            foreach (var template in templates)
-            {
-                if (template.Key != null && !byName.ContainsKey(template.Key))
-                    byName.Add(template.Key, template);
-                if (!string.IsNullOrEmpty(template.Item.Name) &&
-                    Heddle.Precompiled.TemplateKey.TryNormalize(template.Item.Name, out string alias) &&
-                    !byName.ContainsKey(alias))
-                    byName.Add(alias, template);
-            }
+            var result = new Directives();
+            if (string.IsNullOrEmpty(text) || !text.Contains('@'))
+                return result;
 
-            var texts = new List<string>();
-            var visited = new HashSet<string>(System.StringComparer.Ordinal);
-            var pending = new Queue<string>();
-            foreach (var template in templates)
-                if (!template.Item.IsImportOnly)
-                    pending.Enqueue(template.Text);
-            while (pending.Count > 0)
+            var root = DocumentParser.Parse(text, new ParserSettings
             {
-                foreach (string spelling in ScanImports(pending.Dequeue()))
+                RootPath = settings?.RootPath ?? string.Empty,
+                ImportReader = settings?.ImportReader,
+                ImportIdentifier = settings?.ImportIdentifier,
+                ProbeDirectiveLiterals = true
+            }, out _);
+            foreach (var output in root.OutputChains)
+            {
+                // Only the first call owns the chain's {{...}} body. As in HeddleCompiler,
+                // a visible definition takes precedence over the same-named extension.
+                var call = output.Chain[0];
+                if (string.IsNullOrWhiteSpace(call.ParameterTemplate) ||
+                    output.Context.DefenitionExists(call.ExtensionName))
+                    continue;
+
+                if (call.ExtensionName == "model")
                 {
-                    if (!visited.Add(spelling))
-                        continue;
-                    string text = null;
-                    if (Heddle.Precompiled.TemplateKey.TryNormalize(spelling, out string key) &&
-                        byName.TryGetValue(key, out var row))
-                    {
-                        text = row.Text;
-                    }
+                    string spelling = call.ParameterTemplate.Trim();
+                    if (output.ImportSource == null)
+                        result.Model ??= spelling;
                     else
-                    {
-                        try
-                        {
-                            string path = Path.Combine(request.Root ?? string.Empty, spelling);
-                            if (File.Exists(path))
-                                text = File.ReadAllText(path);
-                        }
-                        catch (System.Exception ex) when (ex is IOException || ex is System.UnauthorizedAccessException ||
-                            ex is System.ArgumentException || ex is System.NotSupportedException)
-                        {
-                            // The real compile reports an import it cannot read.
-                        }
-                    }
-
-                    if (text == null)
-                        continue;
-                    texts.Add(text);
-                    pending.Enqueue(text);
+                        importedModel?.Invoke(spelling, result.Usings);
                 }
+                else if (call.ExtensionName == "using")
+                    result.Usings.Add(call.ParameterTemplate.Trim());
             }
-
-            return texts;
-        }
-
-        /// <summary>Every <c>@&lt;&lt;{{path}}</c> import spelling in the text, in order.</summary>
-        internal static List<string> ScanImports(string text)
-        {
-            var imports = new List<string>();
-            if (string.IsNullOrEmpty(text))
-                return imports;
-            int at = 0;
-            while ((at = text.IndexOf("@<<", at, System.StringComparison.Ordinal)) >= 0)
-            {
-                int j = SkipWhitespace(text, at + 3);
-                if (j + 1 < text.Length && text[j] == '{' && text[j + 1] == '{')
-                {
-                    int end = text.IndexOf("}}", j + 2, System.StringComparison.Ordinal);
-                    if (end > j)
-                    {
-                        string spelling = text.Substring(j + 2, end - j - 2);
-                        if (spelling.Length != 0)
-                            imports.Add(spelling);
-                    }
-                }
-
-                at += 3;
-            }
-
-            return imports;
-        }
-
-        /// <summary>Every <c>@using(){{Namespace}}</c> directive spelling in the text, in order — the imports
-        /// the engine resolves a bare <c>@model</c> spelling against (HED7032 needs the same answer).</summary>
-        internal static System.Collections.Generic.List<string> ScanUsingDirectives(string text)
-        {
-            var usings = new System.Collections.Generic.List<string>();
-            if (string.IsNullOrEmpty(text))
-                return usings;
-            int at = 0;
-            while (true)
-            {
-                at = text.IndexOf("@using", at, System.StringComparison.Ordinal);
-                if (at < 0)
-                    return usings;
-                int i = SkipWhitespace(text, at + "@using".Length);
-                if (i < text.Length && text[i] == '(')
-                {
-                    int close = MatchBalanced(text, i, '(', ')');
-                    if (close > i)
-                    {
-                        int j = SkipWhitespace(text, close + 1);
-                        if (j + 1 < text.Length && text[j] == '{' && text[j + 1] == '{')
-                        {
-                            int end = text.IndexOf("}}", j + 2, System.StringComparison.Ordinal);
-                            if (end > j)
-                            {
-                                string spelling = text.Substring(j + 2, end - j - 2).Trim();
-                                if (spelling.Length != 0)
-                                    usings.Add(spelling);
-                            }
-                        }
-                    }
-                }
-                at += "@using".Length;
-            }
-        }
-
-        private static int SkipWhitespace(string text, int i)
-        {
-            while (i < text.Length && char.IsWhiteSpace(text[i]))
-                i++;
-            return i;
-        }
-
-        private static int MatchBalanced(string text, int open, char openChar, char closeChar)
-        {
-            int depth = 0;
-            for (int i = open; i < text.Length; i++)
-            {
-                if (text[i] == openChar)
-                    depth++;
-                else if (text[i] == closeChar && --depth == 0)
-                    return i;
-            }
-
-            return -1;
+            return result;
         }
 
         private static string Quote(string value)

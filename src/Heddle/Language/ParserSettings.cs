@@ -23,6 +23,25 @@ namespace Heddle.Language
         /// token capture, prediction-mode diagnostics, and import provenance stamping.</summary>
         public bool ProvideLanguageFeatures { get; set; }
 
+        // Request-local hover observes the declaration and base before the override
+        // replaces the base in place. No definition objects enter the editor snapshot.
+        internal Action<int, DefinitionItem, PropDeclaration> ObserveDefinition { get; set; }
+        internal Action<int, DefinitionItem> ObservePropScope { get; set; }
+
+        internal void ObserveRead(int offset, string name, DefinitionItem owner)
+        {
+            ObservePropScope?.Invoke(offset, owner);
+            if (ObserveDefinition == null)
+                return;
+            for (var layer = owner; layer != null; layer = layer.BaseDefinition)
+                foreach (var prop in layer.PropDeclarations)
+                    if (prop.Name == name)
+                    {
+                        ObserveDefinition(offset, layer, prop);
+                        return;
+                    }
+        }
+
         /// <summary>
         /// Serves the content of an <c>@&lt;&lt;</c> import. The argument is the import path exactly as written in the
         /// template (resolver-relative). When <c>null</c>, imports are read from disk via
@@ -52,6 +71,13 @@ namespace Heddle.Language
         /// <c>CompileContext</c> adapter in the same assembly, and one consumer does not earn a seam.</para>
         /// </summary>
         internal bool CaptureImportSource { get; set; }
+
+        // A parse-only model probe needs the static value, not the source
+        // spelling of raw delimiters. Runtime compilation shapes its own bodies.
+        internal bool ProbeDirectiveLiterals { get; set; }
+
+        // Capture visible names only at the one header currently being edited.
+        internal int? RegionCompletionOffset { get; set; }
 
         /// <summary>Reads the content of an <c>@&lt;&lt;</c> import, through <see cref="ImportReader"/> when set and
         /// through the default file read otherwise (the pre-seam behavior).</summary>

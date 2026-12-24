@@ -69,6 +69,15 @@ namespace Heddle.Tests.Streaming
             return data;
         }
 
+        [Fact]
+        public void SurrogatePairsAcrossWritesAndUnpairedTailsMatchStringEncoding()
+        {
+            var model = new M { Name = new string('x', 6000) + "\uD83D", Body = "\uDE00" };
+            foreach (var doc in new[] { "@raw(Name)@raw(Body)", "@raw(Name)A@raw(Body)", "@raw(Name)",
+                "@raw(Name)\uDE00", "\uD83D@raw(Body)", "@raw(Name)\uDE00\uD83D@raw(Body)" })
+                SinkTestHarness.AssertThreeSinkParity(doc, model, typeof(M), OutputProfile.Text);
+        }
+
         [Theory]
         [MemberData(nameof(Fixtures))]
         public void RuntimeBackend_ThreeSinksByteIdentical(string document, OutputProfile profile)

@@ -169,6 +169,9 @@ namespace Heddle.Runtime
             var generatedCode = PreparseEmitter.Generate(expressionOptions);
             if (!PreparseCache.TryGet(generatedCode, AssemblyHelper.Generation, out var cached))
             {
+                // Constants and invalid expressions may finish here without a later emit pass.
+                if (context.Analysis != null)
+                    context.Analysis.CSharpTierUsed = true;
                 var firstDiagnostic = context.CompileErrors.Count;
                 // The generation comes back out of the compile rather than being read around it: it is the one the
                 // reference set was taken at, so the entry can only ever be stamped with the set it was built from.

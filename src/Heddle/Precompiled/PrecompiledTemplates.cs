@@ -107,7 +107,7 @@ namespace Heddle.Precompiled
             lock (RegistrationLock)
             {
                 Register(assembly);
-                if (!TryGet(key, out var entry) || entry == null)
+                if (!TryGet(key, out var entry) || !ReferenceEquals(entry.RegisteringAssembly, assembly))
                     throw new InvalidOperationException("Assembly '" + assembly.FullName +
                         "' contains no precompiled template with key '" + key + "'.");
                 var failure = PrecompiledGauntlet.ValidateTyped(entry, defaults, BindingResolver,
@@ -119,8 +119,9 @@ namespace Heddle.Precompiled
                 // so each profile memoizes its own materialization off the same entry.
                 var effective = new TemplateOptions(defaults);
                 effective.OutputProfile = entry.OptionsFingerprint.Profile;
-                var strategy = entry.GetStrategy(effective);
-                if (strategy == null)
+                effective.RenderBudget = defaults.RenderBudget?.Snapshot();
+                var binding = entry.GetBinding(effective);
+                if (binding.Strategy == null)
                 {
                     if (entry.TryGetRequestFault(effective, out var reason, out var detail))
                         throw new PrecompiledMismatchException(entry.Key, reason, detail);
@@ -128,8 +129,8 @@ namespace Heddle.Precompiled
                         "' failed to materialize without a recorded fault.");
                 }
 
-                return new HeddleTemplate(strategy, defaults.Encoder, defaults.RenderBudget, effective,
-                    entry.ModelType);
+                return new HeddleTemplate(binding.Strategy, effective.Encoder, effective.RenderBudget, effective,
+                    entry.ModelType, binding.Profile);
             }
         }
 
@@ -459,7 +460,7 @@ namespace Heddle.Precompiled
             TryResolve(key, options, null, out entry);
 
         /// <summary>Resolves a precompiled entry for a request that also knows the model type it would compile
-        /// the template against — the requesting <see cref="Runtime.CompileContext.RootScopeType"/>. Everything
+        /// the template against — the requesting <see cref="Runtime.CompileContext.ScopeType"/>. Everything
         /// <see cref="TryResolve(string,TemplateOptions,out PrecompiledTemplateInfo)"/> does, plus the gauntlet's
         /// model-type step, which is the only check that can tell a template the host typed from one the build
         /// assumed was untyped.</summary>
@@ -492,7 +493,7 @@ namespace Heddle.Precompiled
 
         /// <summary>The resolve for a caller that already holds the normalized spelling.</summary>
         internal static bool TryResolveNormalized(string normalized, TemplateOptions options,
-            Type requestModelType, out PrecompiledTemplateInfo entry)
+            Type requestModelType, out PrecompiledTemplateInfo entry, bool? dynamicBinding = null)
         {
             entry = null;
             if (options == null)
@@ -500,7 +501,7 @@ namespace Heddle.Precompiled
             if (!TryGetNormalized(normalized, out var found))
                 return false;
 
-            var failure = PrecompiledGauntlet.Validate(found, options, BindingResolver, requestModelType);
+            var failure = PrecompiledGauntlet.Validate(found, options, BindingResolver, requestModelType, dynamicBinding);
             if (failure == null)
             {
                 // A gauntlet pass is not a render: materialize now, so a memoized materialization fault

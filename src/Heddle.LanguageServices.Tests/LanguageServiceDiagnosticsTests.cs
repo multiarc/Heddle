@@ -1,7 +1,9 @@
 using System;
 using System.IO;
 using System.Linq;
+using Heddle.Data;
 using Heddle.LanguageServices;
+using Heddle.Runtime;
 using Xunit;
 
 namespace Heddle.LanguageServices.Tests
@@ -25,6 +27,228 @@ namespace Heddle.LanguageServices.Tests
             finally
             {
                 service.Dispose();
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void DelayedPartialDiagnosticsUseTheOutermostImportOffset(bool missing)
+        {
+            var root = Directory.CreateTempSubdirectory();
+            try
+            {
+                void Write(string file, string text) => File.WriteAllText(System.IO.Path.Combine(root.FullName, file), text);
+                Write("a.heddle", "mid @<<{{b.heddle}}");
+                Write("b.heddle", "@partial(){{leaf.heddle}}");
+                if (!missing)
+                    Write("leaf.heddle", "<a href=\"@(1)\">x</a>");
+                const string text = "prefix @<<{{a.heddle}}";
+                var diagnostic = Assert.Single(Analyze(text, typed: false, rootPath: root.FullName).Diagnostics);
+                Assert.Equal("leaf.heddle", diagnostic.ImportedFrom);
+                Assert.Equal(text.IndexOf("@<<", StringComparison.Ordinal), diagnostic.Offset);
+                Assert.Equal(0, diagnostic.Length);
+                Assert.Equal(missing ? HeddleDiagnosticSeverity.Error : HeddleDiagnosticSeverity.Warning, diagnostic.Severity);
+            }
+            finally
+            {
+                root.Delete(true);
+            }
+        }
+
+        [Fact]
+        public void HiddenCommentDoesNotMaskScriptContext()
+        {
+            const string text = "@*abcdefgh*@<script>@(1){{placeholder}}</script>";
+            var warning = Assert.Single(Analyze(text, typed: false).Diagnostics, d => d.Id == "HED2004");
+            Assert.Contains("<script>", warning.Message);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void BrokenPartialDoesNotSuppressItsSiblings(bool missingFirst)
+        {
+            var root = Directory.CreateTempSubdirectory();
+            try
+            {
+                File.WriteAllText(System.IO.Path.Combine(root.FullName, "wrapper.heddle"), "@partial(){{leaf.heddle}}");
+                File.WriteAllText(System.IO.Path.Combine(root.FullName, "leaf.heddle"), "@(Missing)");
+                const string missing = "@partial(){{absent.heddle}} ";
+                const string nested = "@partial(){{wrapper.heddle}} ";
+                var text = missingFirst ? missing + nested : nested + missing;
+                var snapshot = Analyze(text, typed: false, rootPath: root.FullName);
+                Assert.Equal(2, snapshot.Diagnostics.Count);
+                Assert.Contains(snapshot.Diagnostics, d => d.ImportedFrom == "absent.heddle");
+                Assert.Contains(snapshot.Diagnostics, d => d.ImportedFrom == "leaf.heddle" &&
+                    d.Id == "HED0001" && d.Offset == text.IndexOf(nested, StringComparison.Ordinal) + 1);
+            }
+            finally
+            {
+                root.Delete(true);
+            }
+        }
+
+        [Fact]
+        public void RepeatedBrokenPartialsReportOneErrorAtEachSite()
+        {
+            var root = Directory.CreateTempSubdirectory();
+            try
+            {
+                const int count = 512;
+                const string call = "@partial(){{leaf.heddle}} ";
+                File.WriteAllText(System.IO.Path.Combine(root.FullName, "leaf.heddle"), "@(Missing)");
+                string text = string.Concat(Enumerable.Repeat(call, count));
+                var snapshot = Analyze(text, typed: false, rootPath: root.FullName);
+                var errors = snapshot.Diagnostics.Where(d => d.Id == "HED0001").ToArray();
+                Assert.Equal(count, errors.Length);
+                Assert.Equal(Enumerable.Range(0, count).Select(i => i * call.Length + 1),
+                    errors.Select(error => error.Offset).OrderBy(offset => offset));
+            }
+            finally
+            {
+                root.Delete(true);
+            }
+        }
+
+        [Fact]
+        public void MissingPartialHasOneDiagnosticAtTheRootSite()
+        {
+            const string text = "before @partial(){{trycompile-parity-missing}}";
+            using var service = new HeddleLanguageService(new HeddleLanguageServiceOptions
+            {
+                RootPath = CorpusDir,
+                FileNamePostfix = ".heddle"
+            });
+            var snapshot = service.Analyze(Path, text, 1);
+            Assert.False(snapshot.CSharpTierUsed);
+            var error = Assert.Single(snapshot.Diagnostics);
+            Assert.Equal(HeddleDiagnosticSeverity.Error, error.Severity);
+            Assert.Contains("File not found", error.Message);
+            Assert.Equal("trycompile-parity-missing.heddle", error.ImportedFrom);
+            Assert.Equal(text.IndexOf("partial", StringComparison.Ordinal), error.Offset);
+            Assert.Equal(0, error.Length);
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData(".heddle")]
+        public void MalformedPartialPathDoesNotEndAnalysis(string postfix)
+        {
+            using var service = new HeddleLanguageService(new HeddleLanguageServiceOptions
+            {
+                RootPath = CorpusDir,
+                FileNamePostfix = postfix
+            });
+            var error = Assert.Single(service.Analyze(Path, "@partial(){{bad\0name}}", 1).Diagnostics);
+            Assert.Contains("File not found", error.Message);
+            Assert.Empty(service.Analyze(Path, "valid", 2).Diagnostics);
+        }
+
+        [Theory]
+        [InlineData("", "child.heddle", "leaf.heddle")]
+        [InlineData(".heddle", "child", "leaf")]
+        public void NestedPartialsRetainDeepestOriginAndRootSite(string postfix, string child, string leaf)
+        {
+            var root = Directory.CreateTempSubdirectory();
+            try
+            {
+                void Write(string name, string body) =>
+                    File.WriteAllText(System.IO.Path.Combine(root.FullName, name + postfix), body);
+                Write(child, "spacer @partial(){{" + leaf + "}}");
+                Write(leaf, "@(Missing)");
+                using var service = new HeddleLanguageService(new HeddleLanguageServiceOptions
+                {
+                    RootPath = root.FullName,
+                    FileNamePostfix = postfix,
+                    MaxRecursionCount = 1 // Only definition recursion is capped by this option.
+                });
+                string text = "root prefix @partial(){{" + child + "}}";
+                var error = Assert.Single(service.Analyze(Path, text, 1).Diagnostics);
+                Assert.Equal("HED0001", error.Id);
+                Assert.Equal("leaf.heddle", error.ImportedFrom);
+                Assert.Equal(text.IndexOf("partial", StringComparison.Ordinal), error.Offset);
+                Assert.Equal(0, error.Length);
+                Write(leaf, "<a href=\"@(1)\">x</a>");
+                var warning = Assert.Single(service.Analyze(Path, text, 2).Diagnostics);
+                Assert.Equal("HED2004", warning.Id);
+                Assert.Equal("leaf.heddle", warning.ImportedFrom);
+                Assert.Equal(error.Offset, warning.Offset);
+                Write(leaf, "valid");
+                Assert.Empty(service.Analyze(Path, text + text, 3).Diagnostics);
+            }
+            finally
+            {
+                root.Delete(true);
+            }
+        }
+
+        [Fact]
+        public void CSharpPassInsidePartialCountsForTheAnalysis()
+        {
+            var root = Directory.CreateTempSubdirectory();
+            try
+            {
+                File.WriteAllText(System.IO.Path.Combine(root.FullName, "child.heddle"), "@(@ new System.Object())");
+                using var service = new HeddleLanguageService(new HeddleLanguageServiceOptions
+                {
+                    RootPath = root.FullName,
+                    ExpressionMode = ExpressionMode.FullCSharp
+                });
+                var snapshot = service.Analyze(Path, "@partial(){{child.heddle}}", 1);
+                Assert.Empty(snapshot.Diagnostics);
+                Assert.True(snapshot.CSharpTierUsed);
+                // A fresh symbol forces the Roslyn preparse, even though no method can be emitted.
+                string unknown = "no_such_member_" + Guid.NewGuid().ToString("N");
+                File.WriteAllText(System.IO.Path.Combine(root.FullName, "child.heddle"), "@(@ " + unknown + ")");
+                var invalid = service.Analyze(Path, "@partial(){{child.heddle}}", 2);
+                Assert.True(invalid.CSharpTierUsed);
+                Assert.Contains(invalid.Diagnostics, d => d.ImportedFrom == "child.heddle" &&
+                    d.Message.Contains(unknown));
+            }
+            finally
+            {
+                root.Delete(true);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void CyclicAndDeepPartialGraphsAreBounded(bool cycle)
+        {
+            var root = Directory.CreateTempSubdirectory();
+            try
+            {
+                for (int i = 0; i < (cycle ? 2 : 72); i++)
+                {
+                    string child = cycle && i == 1 ? "./0" : (i + 1).ToString();
+                    File.WriteAllText(System.IO.Path.Combine(root.FullName, i + ".heddle"), "@partial(){{" + child + "}}");
+                }
+                using var service = new HeddleLanguageService(new HeddleLanguageServiceOptions
+                {
+                    RootPath = root.FullName,
+                    FileNamePostfix = ".heddle"
+                });
+                const string text = "root prefix @partial(){{0}}";
+                var error = Assert.Single(service.Analyze(Path, text, 1).Diagnostics);
+                Assert.Contains(cycle ? "cycle" : "too deeply", error.Message);
+                Assert.Equal(text.IndexOf("partial", StringComparison.Ordinal), error.Offset);
+                Assert.Empty(service.Analyze(Path, "valid", 2).Diagnostics);
+                if (cycle)
+                {
+                    using var template = new HeddleTemplate(text, new CompileContext(new TemplateOptions
+                    {
+                        RootPath = root.FullName,
+                        FileNamePostfix = ".heddle"
+                    }));
+                    Assert.False(template.CompileResult.Success);
+                    Assert.Contains("cycle", Assert.Single(template.CompileResult.ErrorList).Error);
+                }
+            }
+            finally
+            {
+                root.Delete(true);
             }
         }
 

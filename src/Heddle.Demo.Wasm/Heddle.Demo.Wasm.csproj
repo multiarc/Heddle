@@ -18,6 +18,8 @@
   <ItemGroup>
     <!-- Disable the C# tier so the trimmer can drop the whole Microsoft.CodeAnalysis graph -->
     <RuntimeHostConfigurationOption Include="Heddle.CSharpTierEnabled" Value="false" Trim="true" />
+    <!-- DemoHost registers its bundled models directly. Drop disk loading and workspace export scans. -->
+    <RuntimeHostConfigurationOption Include="Heddle.LanguageServices.WorkspaceAssembliesEnabled" Value="false" Trim="true" />
     <!-- Reflection roots: the demo picker reflects over the models, the engine over extensions/functions -->
     <TrimmerRootAssembly Include="Heddle.Demo.Models" />
     <TrimmerRootDescriptor Include="linker\Heddle.Demo.roots.xml" />

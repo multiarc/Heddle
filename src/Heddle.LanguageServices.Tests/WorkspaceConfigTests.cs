@@ -1,3 +1,4 @@
+using System.IO;
 using System.Linq;
 using Heddle.Data;
 using Heddle.LanguageServices;
@@ -12,6 +13,48 @@ namespace Heddle.LanguageServices.Tests
     /// </summary>
     public class WorkspaceConfigTests
     {
+        [Fact]
+        public void InvalidAssemblyItemsWarnAndPreserveValidPaths()
+        {
+            var options = WorkspaceConfig.Read("/ws", "{\"assemblies\":[42,null,\"  \",\"bin/good.dll\"]}");
+            Assert.Equal(Path.Combine("/ws", "bin/good.dll"), Assert.Single(options.AssemblyPaths));
+            Assert.Equal(3, options.ConfigurationMessages.Count);
+            Assert.All(options.ConfigurationMessages, message => Assert.Contains("assemblies", message));
+        }
+
+        [Theory]
+        [InlineData("{")]
+        [InlineData("")]
+        [InlineData("[]")]
+        [InlineData("null")]
+        [InlineData("{\"outputProfile\":\"text\",\"fileNamePostfix\":\"\\uD800\"}")]
+        public void InvalidDocumentKeepsWorkspaceDefaultsAndLogsOnce(string json)
+        {
+            var options = WorkspaceConfig.Read("/ws", json);
+            Assert.Equal("/ws", options.RootPath);
+            Assert.Equal(OutputProfile.Html, options.OutputProfile);
+            Assert.Empty(options.AssemblyPaths);
+            Assert.Contains(WorkspaceConfig.FileName, Assert.Single(options.ConfigurationMessages));
+        }
+
+        [Fact]
+        public void AFileLockedForWritingKeepsTheEditorRunning()
+        {
+            var root = Directory.CreateTempSubdirectory();
+            try
+            {
+                string path = Path.Combine(root.FullName, WorkspaceConfig.FileName);
+                using var locked = File.Open(path, FileMode.Create, FileAccess.Write, FileShare.None);
+                var options = WorkspaceConfig.ReadFile(root.FullName);
+                Assert.Equal(root.FullName, options.RootPath);
+                Assert.Contains("Cannot read file", Assert.Single(options.ConfigurationMessages));
+            }
+            finally
+            {
+                root.Delete(true);
+            }
+        }
+
         [Theory]
         [InlineData("text", OutputProfile.Text)]
         [InlineData("TEXT", OutputProfile.Text)]

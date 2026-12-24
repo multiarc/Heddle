@@ -12,5 +12,8 @@ namespace Heddle.Data
         /// <see cref="RenderBudget.MaxRenderTime"/>); throws
         /// <see cref="Heddle.Exceptions.TemplateRenderBudgetException"/> when the deadline has passed.</summary>
         void TickDeadline();
+
+        /// <summary>Apply the same deadline and independent output limits while collecting a nested value.</summary>
+        IScopeRenderer ForValue(IScopeRenderer sink);
     }
 }

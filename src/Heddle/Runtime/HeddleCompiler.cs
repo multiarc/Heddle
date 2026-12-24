@@ -43,8 +43,9 @@ namespace Heddle.Runtime
             var importOrigin = parseContext.ImportOrigin;
             if (importOrigin == null)
             {
+                int length = parseContext.OriginIdentity.SourceLength;
                 compileScope.CompileContext.ScopeMap?.Record(
-                    parseContext.AbsoluteOffset, document.Length,
+                    parseContext.AbsoluteOffset, length > 0 ? length : rawText?.Length ?? document.Length,
                     compileScope.ScopeType, chainedType);
             }
 
@@ -83,16 +84,22 @@ namespace Heddle.Runtime
             ParseContext parseContext, ExType chainedType, string rawText)
         {
             var bodyRecord = compileScope.CompileContext.FormRecord;
-            if (bodyRecord == null)
-                return CompileBodyInner(document, compileScope, parseContext, chainedType, rawText);
-            bodyRecord.EnterBody();
+            bodyRecord?.EnterBody();
             try
             {
                 return CompileBodyInner(document, compileScope, parseContext, chainedType, rawText);
             }
+            catch
+            {
+                // A strict replay exception can abort a whole body before a document
+                // adopts its chains. The shared compile map also covers nested items.
+                foreach (var item in compileScope.CompileContext.CompiledItems.Values.ToArray())
+                    item.CompiledItem?.Dispose();
+                throw;
+            }
             finally
             {
-                bodyRecord.ExitBody();
+                bodyRecord?.ExitBody();
             }
         }
 
@@ -111,6 +118,7 @@ namespace Heddle.Runtime
             DocumentShaping.ReplaceRawOutput(parseContext, ref workingDocument);
             ProcessBranchSets(parseContext, compileScope, ref workingDocument);
             var documentElements = new List<DocumentElement>();
+            List<TemplateChain> directives = null;
             // HED2004 left scan excises earlier @(…) source spans; they're unresolved interpolation, not HTML literal.
             var htmlLintLeftSpans = new List<BlockPosition>();
             foreach (var extensions in parseContext.OutputChains)
@@ -118,6 +126,7 @@ namespace Heddle.Runtime
                 var element = new DocumentElement(extensions.BlockPosition);
                 ExType returnTypeChainedPrevious = chainedType;
                 bool hasProducerToRight = false;
+                bool encodedOutput = false;
                 foreach (var item in ((ICollection<OutputItem>) extensions.Chain).Reverse())
                 {
                     try
@@ -128,6 +137,7 @@ namespace Heddle.Runtime
                         {
                             MarkChainConsumer(compiledItem, item, hasProducerToRight);
                             element.CallChain.Add(compiledItem);
+                            encodedOutput = compiledItem.Extension is EmptyHtmlExtension;
                         }
                     }
                     catch (Heddle.Precompiled.PrecompiledStrictLoadException)
@@ -144,6 +154,7 @@ namespace Heddle.Runtime
 
                 if (returnTypeChainedPrevious == null)
                 {
+                    (directives ??= new List<TemplateChain>()).Add(element.CallChain);
                     DocumentShaping.RemoveEmptyItem(parseContext, extensions.BlockPosition, ref workingDocument,
                         trimDirectiveLines);
                 }
@@ -152,7 +163,7 @@ namespace Heddle.Runtime
                     // Profile and coordinates are consistent here.
                     OutputLints.ScanHtmlContextLint(extensions, htmlLintLeftSpans, compileScope.CompileWarnings,
                         workingDocument,
-                        compileScope.CompileContext.OutputProfile == OutputProfile.Html);
+                        encodedOutput && compileScope.CompileContext.OutputProfile == OutputProfile.Html);
                     documentElements.Add(element);
                     htmlLintLeftSpans.Add(extensions.BlockPosition);
                 }
@@ -191,6 +202,8 @@ namespace Heddle.Runtime
                 {
                     documentElements.Add(element);
                 }
+                else
+                    (directives ??= new List<TemplateChain>()).Add(element.CallChain);
             }
 
             var record = compileScope.CompileContext.FormRecord;
@@ -198,7 +211,12 @@ namespace Heddle.Runtime
             if (record != null)
                 formDocument = record.BeginDocument(parseContext, rawText ?? document, workingDocument,
                     documentElements);
-            var runtime = new RuntimeDocument(workingDocument, documentElements.ToArray(), compileScope);
+            if (directives != null && FormCursor.Current is FormCursor cursor)
+            {
+                cursor.RetireAfterReplay(directives);
+                directives = null;
+            }
+            var runtime = new RuntimeDocument(workingDocument, documentElements.ToArray(), compileScope, directives);
             if (record != null)
                 record.EndDocument(formDocument, runtime);
             return runtime;
@@ -231,8 +249,13 @@ namespace Heddle.Runtime
         private static void ProcessBranchSets(ParseContext parseContext, CompileScope compileScope,
             ref string workingDocument)
         {
-            DocumentShaping.StripBranchSets(parseContext, ref workingDocument,
-                chain => Classify(chain, chain.Chain != null && chain.Chain.Count > 0 ? chain.Chain[0] : null),
+            Func<OutputChain, DocumentShaping.BranchKind> classify = static chain => Classify(chain, null);
+            if (compileScope.CompileContext.RegionFillScope != null)
+            {
+                var fills = compileScope.CompileContext.RegionFillScope;
+                classify = chain => Classify(chain, fills);
+            }
+            DocumentShaping.StripBranchSets(parseContext, ref workingDocument, classify,
                 new BranchSetLint(compileScope.CompileWarnings, compileScope.CompileErrors, HasScopeChannel));
         }
 
@@ -240,16 +263,19 @@ namespace Heddle.Runtime
             TemplateFactory.TryGetExtensionType(name, out var extensionType) &&
             extensionType.IsHaveAttribute<ScopeChannelAttribute>(true);
 
-        private static DocumentShaping.BranchKind Classify(OutputChain chain, OutputItem leftmost)
+        private static DocumentShaping.BranchKind Classify(OutputChain chain, RegionFillScope fills)
         {
+            var leftmost = chain.Chain != null && chain.Chain.Count > 0 ? chain.Chain[0] : null;
             if (leftmost == null)
                 return DocumentShaping.BranchKind.Other;
             var name = leftmost.ExtensionName;
-            if (chain.Context != null && chain.Context.DefenitionExists(name))
-                return DocumentShaping.BranchKind.Other;  // Definition shadows extension.
-
             if (string.IsNullOrEmpty(name) ||
                 !TemplateFactory.TryGetExtensionType(name, out var extensionType))
+                return DocumentShaping.BranchKind.Other;
+
+            // Match CompileItem before stripping gaps. A fill can call a public sibling
+            // even when that name is absent from the caller's lexical definitions.
+            if (chain.Context != null && RegionFillScope.Resolve(fills, chain.Context, name) != null)
                 return DocumentShaping.BranchKind.Other;
 
             var role = extensionType.GetBranchRole();  // inherit: true
@@ -271,21 +297,30 @@ namespace Heddle.Runtime
             ParseContext parseContext, ImportSource import, ExType returnTypeChainedPrevious)
         {
             TemplateChain result = new TemplateChain();
-            bool hasProducerToRight = false;
-            foreach (var item in items.Reverse())
+            try
             {
-                var compiledItem = CompileItem(item, compileContext, parseContext, import,
-                    ref returnTypeChainedPrevious, chainParameter: true);
-                if (compiledItem != null)
+                bool hasProducerToRight = false;
+                foreach (var item in items.Reverse())
                 {
-                    MarkChainConsumer(compiledItem, item, hasProducerToRight);
-                    result.Add(compiledItem);
+                    var compiledItem = CompileItem(item, compileContext, parseContext, import,
+                        ref returnTypeChainedPrevious, chainParameter: true);
+                    if (compiledItem != null)
+                    {
+                        MarkChainConsumer(compiledItem, item, hasProducerToRight);
+                        result.Add(compiledItem);
+                    }
+
+                    hasProducerToRight = true;
                 }
 
-                hasProducerToRight = true;
+                return result;
             }
-
-            return result;
+            catch
+            {
+                // Transfer to ChainedParameter happens only after the whole chain succeeds.
+                result.Dispose();
+                throw;
+            }
         }
 
         // Chain consumers with no {{...}} body receive producer output via the chained channel; flagged structurally
@@ -313,6 +348,8 @@ namespace Heddle.Runtime
             // The cursor carries the anchor for as long as this item compiles: the hook that asks for
             // its body from inside that compile has only the item to name it by.
             var cursor = compileScope.FormCursor ?? FormCursor.Current;
+            var delayed = compileScope.CompileContext.DelayedTemplates;
+            int delayedStart = delayed.Count;
             int savedAnchor = cursor == null ? -1
                 : cursor.EnterItem(ImportAnchor(import, extensionItem.Position));
             try
@@ -335,6 +372,21 @@ namespace Heddle.Runtime
                 {
                     record.PopItem();
                 }
+            }
+            catch
+            {
+                // Roll back the callbacks of the entire abandoned item, including
+                // successful producers in a parameter chain that failed farther left.
+                if (delayed.Count > delayedStart)
+                    delayed.RemoveRange(delayedStart, delayed.Count - delayedStart);
+                // A failed InitStart may already own a compiled body. It will never
+                // reach a document's chain, so retire the partial item here.
+                if (compileScope.CompileContext.CompiledItems.TryGetValue(extensionItem, out var failed))
+                {
+                    compileScope.CompileContext.CompiledItems.Remove(extensionItem);
+                    failed.CompiledItem?.Dispose();
+                }
+                throw;
             }
             finally
             {
@@ -387,17 +439,8 @@ namespace Heddle.Runtime
             ExType inputModelType = null;
             ExType dataType;
             IExtension extension;
-            DefinitionItem definitionItem = null;
-            // Ambient fill scope is consulted before parse-context lookup to reach region calls at any callee depth.
-            var regionFills = compileScope.CompileContext.RegionFillScope;
-            if (regionFills != null && regionFills.TryGet(extensionItem.ExtensionName, out var filledRegion))
-            {
-                definitionItem = filledRegion;
-            }
-            else if (parseContext.DefenitionExists(extensionItem.ExtensionName))
-            {
-                definitionItem = parseContext.GetDefenition(extensionItem.ExtensionName);
-            }
+            var definitionItem = RegionFillScope.Resolve(compileScope.CompileContext.RegionFillScope,
+                parseContext, extensionItem.ExtensionName);
 
             // Named arguments require the native tier and a definition target.
             if (extensionItem.CallParameter.PropArguments != null)
@@ -490,7 +533,7 @@ namespace Heddle.Runtime
                     };
                     if (record != null)
                         record.SetBodyOwner(carrierItem, extensionItem);
-                    extension = CreateExtension(carrierItem, compileScope,
+                    extension = CreateExtension(result.CompiledItem, carrierItem, compileScope,
                         extensionItem.Context ?? parseContext, ref result.ReturnTypeChainedPrevious, null,
                         dataType, null, chainParameter, out var carrierName);
                     // What flows down the chain is what the carrier produces — its rendered text, the
@@ -516,6 +559,7 @@ namespace Heddle.Runtime
                 }
             }
 
+            TemplateChain parameterChain = null;
             if (extensionItem.CallParameter.IsModelTypeParameter)
             {
                 if (extensionItem.CallParameter.ModelParameter.Any() &&
@@ -563,7 +607,7 @@ namespace Heddle.Runtime
                 OptionalValue<object> constantResult =
                     compileScope.CSharpContext.ParseAndGetResultType(compileScope.CompileContext, expressionOptions,
                         out dataType);
-                extension = CreateExtension(extensionItem, compileScope, extensionItem.Context ?? parseContext,
+                extension = CreateExtension(result.CompiledItem, extensionItem, compileScope, extensionItem.Context ?? parseContext,
                     ref result.ReturnTypeChainedPrevious, null, dataType, definitionItem, chainParameter,
                     out var csharpName);
                 var csharpRecord = compileScope.CompileContext.FormRecord;
@@ -624,12 +668,14 @@ namespace Heddle.Runtime
                 var chainRecord = compileScope.CompileContext.FormRecord;
                 if (chainRecord != null)
                     chainRecord.SetItemPayload(extensionItem, chainRecord.BuildChain(callParameter));
-                WarnOnRedundantEncoding(extensionItem, callParameter, compileScope);
+                parameterChain = callParameter;
             }
 
-            extension = CreateExtension(extensionItem, compileScope, extensionItem.Context ?? parseContext,
+            extension = CreateExtension(result.CompiledItem, extensionItem, compileScope, extensionItem.Context ?? parseContext,
                 ref result.ReturnTypeChainedPrevious, inputModelType, dataType, definitionItem, chainParameter,
                 out var tailName);
+            if (parameterChain != null && extension is EmptyHtmlExtension)
+                WarnOnRedundantEncoding(extensionItem, parameterChain, compileScope);
             if (DeferredResult.IsDeferred(dataType))
                 result.ReturnTypeChainedPrevious = DeferredResult.Deferred;
             if (extension != null)
@@ -669,11 +715,12 @@ namespace Heddle.Runtime
             int sliceOffset = cursor.EnterRefusalFragment(extensionItem.Position,
                 extensionItem.ParameterTemplate, sourceText, faultAnchor);
             bool translated = sliceOffset >= 0;
+            RuntimeDocument fragment = null;
             try
             {
                 var fragmentParse = DocumentParser.Parse(sourceText, fragmentContext,
                     out var fragmentClean);
-                var fragment = Compile(fragmentClean, fragmentScope, fragmentParse, null);
+                fragment = Compile(fragmentClean, fragmentScope, fragmentParse, null);
                 fragmentScope.Compile();
                 if (fragmentScope.CompileErrors.Count != 0)
                 {
@@ -693,17 +740,20 @@ namespace Heddle.Runtime
 
                 if (fragment == null)
                     return null;
-                return new TemplateItem
+                var owner = new TemplateItem
                 {
                     Extension = new RefusalFragmentExtension(fragment, extensionItem.Position),
                     Parameter = new Runtime.Parameters.CompiledParameter
                         {ParameterImplementation = (model, chained, root) => model},
                     Position = extensionItem.Position
                 };
+                fragment = null; // Ownership passed to the wrapper.
+                return owner;
             }
             finally
             {
                 cursor.ExitBody();
+                fragment?.Dispose();
             }
         }
 
@@ -971,8 +1021,6 @@ namespace Heddle.Runtime
         {
             if (extensionItem.ExtensionName.Length != 0)
                 return;
-            if (!string.IsNullOrEmpty(extensionItem.ParameterTemplate))
-                return;
             if (compileScope.CompileContext.OutputProfile != OutputProfile.Html)
                 return;
 
@@ -995,9 +1043,8 @@ namespace Heddle.Runtime
         /// Resolves carrier name: Html profile redirects bodiless unnamed carriers to EmptyHtmlExtension.
         /// Records UnnamedOutputCompiled for HED2002.
         /// </summary>
-        private static string UnnamedCarrierName(OutputItem item, CompileContext context)
+        private static string UnnamedCarrierName(bool hasBody, CompileContext context)
         {
-            bool hasBody = !string.IsNullOrEmpty(item.ParameterTemplate);
             if (!hasBody)
                 context.UnnamedOutputCompiled = true;
             OutputProfileRules.ResolveUnnamedCarrier(context.OutputProfile, hasBody, out var kind, out _);
@@ -1007,7 +1054,7 @@ namespace Heddle.Runtime
         private static Type UnwrapExtension(IExtension extension) =>
             (extension as ExtensionParameterCarrier)?.Inner.GetType() ?? extension.GetType();
 
-        private static IExtension CreateExtension(OutputItem extensionItem, CompileScope compileScope,
+        private static IExtension CreateExtension(TemplateItem owner, OutputItem extensionItem, CompileScope compileScope,
             ParseContext parseContext,
             ref ExType returnTypeChainedPrevious, ExType inputModelType, ExType dataType,
             DefinitionItem definition, bool chainParameter, out string resolvedName)
@@ -1019,7 +1066,7 @@ namespace Heddle.Runtime
             if (definition != null)
             {
                 var def = CompileFromDefenition(definition, compileScope, out var acceptType);
-                extension = def;
+                owner.Extension = extension = def;
                 resolvedName = definition.Name;
                 if (record != null)
                     record.RecordDefinition(definition, acceptType);
@@ -1067,12 +1114,7 @@ namespace Heddle.Runtime
                 RegionFillScope bodyFills;
                 if (definition.IsRegion)
                 {
-                    bool resolvedFromFillScope = ambientFills != null &&
-                                                 ambientFills.TryGet(definition.Name, out var fromScope) &&
-                                                 ReferenceEquals(fromScope, definition);
-                    bodyFills = resolvedFromFillScope
-                        ? ambientFills.WithRebind(definition.Name, definition.BaseDefinition)
-                        : ambientFills;
+                    bodyFills = ambientFills?.ForRegionBody(definition);
                 }
                 else
                 {
@@ -1111,10 +1153,12 @@ namespace Heddle.Runtime
             }
             else
             {
-                var carrierName = extensionItem.ExtensionName.Length == 0 && !chainParameter
-                    ? UnnamedCarrierName(extensionItem, compileScope.CompileContext)
+                bool unnamed = extensionItem.ExtensionName.Length == 0 && !chainParameter;
+                bool hasBodyText = !string.IsNullOrEmpty(extensionItem.ParameterTemplate);
+                var carrierName = unnamed
+                    ? UnnamedCarrierName(hasBodyText, compileScope.CompileContext)
                     : extensionItem.ExtensionName;
-                extension = TemplateFactory.Create(carrierName, extensionItem.Position, parseContext,
+                owner.Extension = extension = TemplateFactory.Create(carrierName, extensionItem.Position, parseContext,
                     compileScope.CompileContext);
                 if (extension == null)
                     return null;
@@ -1140,7 +1184,29 @@ namespace Heddle.Runtime
                     dataTypeAttributes.Select(a => (ExType) a.DataType).ToArray());
 
                 returnTypeChainedPrevious = InitializeTemplate(extension, extensionItem.ParameterTemplate, dataType,
-                    returnTypeChainedPrevious, compileScope, parseContext, extensionItem);
+                    returnTypeChainedPrevious, compileScope, parseContext, extensionItem, chainParameter);
+
+                // Only body compilation can tell whether a rescoping container actually runs a body.
+                // A literal or a body stripped to zero processors emits the model value, so bind the
+                // same carrier as a bare output. The original body has already been recorded once.
+                if (unnamed && hasBodyText && extension is EmptyExtension container && !container.HasExecutableBody)
+                {
+                    resolvedName = UnnamedCarrierName(false, compileScope.CompileContext);
+                    if (resolvedName != carrierName)
+                    {
+                        // The discarded body can share definition nodes with output that
+                        // has not yet been compiled. Release it with the owning item.
+                        owner.InertBody = container;
+                        owner.Extension = null;
+                        owner.Extension = extension = TemplateFactory.Create(resolvedName, extensionItem.Position, parseContext,
+                            compileScope.CompileContext);
+                        if (extension == null)
+                            return null;
+                        templateType = extension.GetType();
+                        returnTypeChainedPrevious = InitializeTemplate(extension, null, dataType,
+                            incomingChained, compileScope, parseContext, extensionItem);
+                    }
+                }
 
                 // Wrap parameter-declaring extensions after InitializeTemplate so render-type attributes stay on inner extension (carrier-transparency).
                 if (PropLayout.DeclaresExtensionParameters(templateType))
@@ -1171,7 +1237,7 @@ namespace Heddle.Runtime
             string ownerDisplay, BlockPosition ownerCallPosition)
         {
             var cache = compileScope.CompileContext.ResolvedPropLayouts;
-            var key = "ext!" + extensionType.AssemblyQualifiedName;
+            var key = extensionType;
             if (!cache.TryGetValue(key, out var layout))
             {
                 layout = PropLayout.ResolveFromExtension(extensionType, compileScope, ownerDisplay,
@@ -1188,7 +1254,7 @@ namespace Heddle.Runtime
         private static PropLayout ResolveLayoutCached(DefinitionItem definition, CompileScope compileScope)
         {
             var cache = compileScope.CompileContext.ResolvedPropLayouts;
-            var key = definition.Name + "@" + definition.Position;
+            var key = definition.BodyOrigin;
             if (!cache.TryGetValue(key, out var layout))
             {
                 layout = PropLayout.Resolve(definition, compileScope);
@@ -1204,7 +1270,7 @@ namespace Heddle.Runtime
         private static RegionLayout ResolveRegionLayoutCached(DefinitionItem definition, CompileScope compileScope)
         {
             var cache = compileScope.CompileContext.ResolvedRegionLayouts;
-            var key = definition.Name + "@" + definition.Position;
+            var key = definition.BodyOrigin;
             if (!cache.TryGetValue(key, out var layout))
             {
                 layout = RegionLayout.Resolve(definition, compileScope);
@@ -1275,7 +1341,7 @@ namespace Heddle.Runtime
                     }
                 });
 
-            return fills == null ? null : new RegionFillScope(fills);
+            return fills == null ? null : new RegionFillScope(definition, fills);
         }
 
         /// <summary>
@@ -1392,7 +1458,7 @@ namespace Heddle.Runtime
                     else
                     {
                         plan.Add(new PropsBinder.DynamicSlot(slot.Index, param,
-                            BuildNumericConvert(argType.Type, slot.Type.Type)));
+                            PropConversion.BuildNumericConvert(argType.Type, slot.Type.Type)));
                         if (record != null)
                         {
                             if (formSlots == null)
@@ -1430,18 +1496,6 @@ namespace Heddle.Runtime
             var argName = argType == null ? "unknown" : argType.IsDynamic ? "dynamic" : argType.Type.ToString();
             return
                 $"Prop '{slot.Name}' of {ownerDisplay} expects {slot.Type.Type}, but the argument type is {argName}.";
-        }
-
-        /// <summary>
-        /// Builds boxed-value converter for numeric widening; <c>null</c> when no runtime conversion needed.
-        /// </summary>
-        private static Func<object, object> BuildNumericConvert(Type argType, Type propType)
-        {
-            var argUnderlying = Nullable.GetUnderlyingType(argType) ?? argType;
-            var propUnderlying = Nullable.GetUnderlyingType(propType) ?? propType;
-            if (argUnderlying != propUnderlying && NumericPromotion.IsImplicitNumeric(argUnderlying, propUnderlying))
-                return raw => raw == null ? null : Convert.ChangeType(raw, propUnderlying, CultureInfo.InvariantCulture);
-            return null;
         }
 
         private static DefinitionBaseExtension CompileFromDefenition(DefinitionItem definition,
@@ -1497,7 +1551,7 @@ namespace Heddle.Runtime
 
         private static ExType InitializeTemplate
         (IExtension extension, string parameterFastString, ExType modelType, ExType chainedType,
-            CompileScope compileScope, ParseContext parseContext, OutputItem sourceItem = null)
+            CompileScope compileScope, ParseContext parseContext, OutputItem sourceItem = null, bool isArgument = false)
         {
             modelType ??= typeof(object);
             chainedType ??= typeof(object);
@@ -1508,7 +1562,8 @@ namespace Heddle.Runtime
             extension.SetUpRenderType(directRender);
             var initContext = new InitContext(parameterFastString, compileScope, parseContext)
             {
-                SourceItem = sourceItem
+                SourceItem = sourceItem,
+                IsArgument = isArgument
             };
             return extension.InitStart(initContext, modelType, chainedType, compileScope.ScopeType);
         }

@@ -77,7 +77,7 @@ namespace Heddle.Tests
         }
 
         /// <summary>Builds a template with the counting witness; installs the strategy as the document's own
-        /// strategy to match the store-block invariant (<c>_processStrategy == _runtimeDocument.Strategy</c>).</summary>
+        /// strategy before constructing the render snapshot.</summary>
         private static HeddleTemplate CreateWitnessTemplate(CountingRuntimeDocument document, IProcessStrategy strategy)
         {
             var template = new HeddleTemplate();
@@ -88,8 +88,7 @@ namespace Heddle.Tests
                 Assert.NotNull(backing);
                 backing.SetValue(document, strategy);
             }
-            SetField(template, "_runtimeDocument", document);
-            SetField(template, "_processStrategy", strategy ?? document.Strategy);
+            SetField(template, "_state", new HeddleTemplate.RenderState(document, new CompileContext(), "x", OutputProfile.Html));
             return template;
         }
 

@@ -1,4 +1,7 @@
 ﻿using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.CompilerServices;
 using Heddle.Attributes;
 using Heddle.Core;
 using Heddle.Data;
@@ -15,10 +18,20 @@ namespace Heddle.Extensions {
     public class PartialExtension: AbstractExtension
     {
         protected HeddleTemplate InnerTemplate;
+        internal RuntimeDocument ChildDocument => InnerTemplate?.CurrentDocument;
 
         public override object ProcessData (in Scope scope)
         {
-            return InnerTemplate?.Generate(scope.ModelData, scope.ChainedData);
+            if (InnerTemplate == null || scope.Renderer == null)
+                return InnerTemplate?.Generate(scope.ModelData, scope.ChainedData);
+
+            // A compiled strategy is shared across requests. Collect the value under the
+            // active render's encoder and deadline, even when the child was bound earlier.
+            var value = new ScopeRenderer(0);
+            value.SetOutputEncoder((scope.Renderer as IEncoderCarrier)?.Encoder);
+            var sink = (scope.Renderer as IBudgetProbe)?.ForValue(value) ?? value;
+            InnerTemplate.Render(scope.ModelData, scope.ChainedData, null, sink);
+            return value.ToString();
         }
 
         public override void RenderData(in Scope scope)
@@ -48,28 +61,102 @@ namespace Heddle.Extensions {
 
         public override void CompleteInit(CompileScope newScope, ParseContext parseContext)
         {
-            InnerTemplate = new HeddleTemplate();
-
-            // Partials AddRange the child compile's errors, whose coordinates belong to the child template, so mark
-            // them with a shared origin at the @partial site for facade re-anchoring.
-            bool markProvenance = newScope.Options.ProvideLanguageFeatures;
-            int ceMark = markProvenance ? newScope.CompileErrors.Count : 0;
-
-            var result = InnerTemplate.Compile(newScope.CompileContext);
-            if (!result.Success)
+            var context = newScope.CompileContext;
+            var settings = new ParserSettings { RootPath = newScope.Options.RootPath };
+            string file = newScope.Options.TemplateName + newScope.Options.FileNamePostfix;
+            string path = settings.ResolveImportPath(file);
+            string key = settings.ImportIdentity(file);
+            var active = context.ActivePartials ??= new HashSet<string>(StringComparer.Ordinal);
+            int errors = newScope.CompileErrors.Count;
+            int warnings = newScope.CompileWarnings.Count;
+            // Each partial starts another parser and compiler on this stack. Editor requests
+            // also use the existing composition import depth and expansion bounds.
+            if (!HasStackSpace() || (context.Analysis != null && active.Count >= ParserSettings.MaxImportDepth))
+                newScope.CompileErrors.Add("Partial templates are nested too deeply."
+                    .ToError(Position, HeddleDiagnosticIds.TemplateNestedTooDeeply));
+            else if (context.Analysis != null && context.Analysis.RemainingPartials-- <= 0)
+                newScope.CompileErrors.Add("Too many partial templates in one compile.".ToError(Position));
+            else if (!active.Add(key))
+                newScope.CompileErrors.Add($"Partial template cycle at '{path}'.".ToError(Position));
+            else
             {
-                newScope.CompileErrors.AddRange(result.Errors);
+                try
+                {
+                    CompileChild(context, path);
+                }
+                finally
+                {
+                    active.Remove(key);
+                }
             }
 
-            if (markProvenance)
+            if (newScope.Options.ProvideLanguageFeatures)
             {
-                var origin = new ImportOrigin(newScope.Options.FullPath, Position);
-                var errors = newScope.CompileErrors;
-                for (int i = ceMark; i < errors.Count; i++)
+                var origin = new ImportOrigin(path, parseContext?.ImportOrigin?.Site ?? Position);
+                Stamp(newScope.CompileErrors, errors, origin);
+                Stamp(newScope.CompileWarnings, warnings, origin);
+            }
+        }
+
+        private static bool HasStackSpace()
+        {
+#if NETSTANDARD2_0
+            try
+            {
+                RuntimeHelpers.EnsureSufficientExecutionStack();
+                return true;
+            }
+            catch (InsufficientExecutionStackException)
+            {
+                return false;
+            }
+#else
+            return RuntimeHelpers.TryEnsureSufficientExecutionStack();
+#endif
+        }
+
+        private void CompileChild(CompileContext context, string path)
+        {
+            InnerTemplate = new HeddleTemplate();
+            var child = context.ForPartialCompilation();
+            HeddleCompileResult result;
+            if (context.Analysis == null || !string.IsNullOrEmpty(context.Options.FileNamePostfix))
+                result = InnerTemplate.Compile(child);
+            else
+            {
+                // With no postfix the editor resolves explicit filenames. The public file
+                // compilation API requires a nonempty postfix.
+                string text;
+                try
                 {
-                    if (errors[i].ImportOrigin == null)
-                        errors[i].ImportOrigin = origin;
+                    text = File.ReadAllText(path);
                 }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException ||
+                    e is ArgumentException || e is NotSupportedException)
+                {
+                    context.CompileErrors.Add($"File not found [{path}].".ToError(Position));
+                    return;
+                }
+                result = InnerTemplate.Compile(text, child);
+            }
+
+            // Append only this child's result. Earlier sibling failures must neither
+            // block finalization nor be copied and searched once per later call.
+            if (!result.Success)
+                context.CompileErrors.AddRange(result.Errors);
+            context.CompileWarnings.AddRange(child.CompileWarnings);
+            if (context.Options.ProvideLanguageFeatures && result.Context != null)
+                context.CompileWarnings.AddRange(result.Context.Warnings);
+        }
+
+        private static void Stamp<T>(List<T> entries, int start, ImportOrigin origin) where T : HeddleCompileError
+        {
+            for (int i = start; i < entries.Count; i++)
+            {
+                if (entries[i].ImportOrigin == null)
+                    entries[i].ImportOrigin = origin;
+                else
+                    entries[i].ImportOrigin.Site = origin.Site;
             }
         }
 

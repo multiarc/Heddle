@@ -109,9 +109,13 @@ namespace Heddle.LanguageServer
         [JsonRpcMethod("shutdown")]
         public object Shutdown()
         {
-            _shutdownReceived = true;
-            _service?.Dispose();
-            _service = null;
+            lock (_lifecycleGate)
+            {
+                _shutdownReceived = true;
+                _initialized = false;
+                _service?.Dispose();
+                _service = null;
+            }
             return null;
         }
 
@@ -142,7 +146,8 @@ namespace Heddle.LanguageServer
         public void DidOpen(LspProtocol.DidOpenTextDocumentParams @params)
         {
             var doc = @params.TextDocument;
-            _buffers[doc.Uri] = (doc.Text ?? string.Empty, doc.Version);
+            lock (_lifecycleGate)
+                _buffers[doc.Uri] = (doc.Text ?? string.Empty, doc.Version);
             AnalyzeAndPublish(doc.Uri);
         }
 
@@ -162,8 +167,11 @@ namespace Heddle.LanguageServer
                 text = change.Text ?? string.Empty;
             }
 
-            _buffers[uri] = (text, @params.TextDocument.Version);
-            ScheduleDebounced(uri);
+            lock (_lifecycleGate)
+            {
+                _buffers[uri] = (text, @params.TextDocument.Version);
+                ScheduleDebounced(uri);
+            }
         }
 
         [JsonRpcMethod("textDocument/didSave", UseSingleObjectParameterDeserialization = true)]
@@ -175,9 +183,17 @@ namespace Heddle.LanguageServer
         public void DidClose(LspProtocol.DidCloseTextDocumentParams @params)
         {
             var uri = @params.TextDocument.Uri;
-            _buffers.TryRemove(uri, out _);
-            _service?.Close(UriToPath(uri));
-            PublishDiagnostics(uri, null, Array.Empty<LspProtocol.Diagnostic>());
+            lock (_lifecycleGate)
+            {
+                _buffers.TryRemove(uri, out _);
+                if (_debounce.TryRemove(uri, out var pending))
+                {
+                    pending.Cancel();
+                    pending.Dispose();
+                }
+                _service?.Close(UriToPath(uri));
+                PublishDiagnostics(uri, null, Array.Empty<LspProtocol.Diagnostic>());
+            }
         }
 
         [JsonRpcMethod("textDocument/completion", UseSingleObjectParameterDeserialization = true)]
@@ -212,12 +228,12 @@ namespace Heddle.LanguageServer
         private LspProtocol.CompletionItem[] CompletionCore(LspProtocol.CompletionParams @params, CancellationToken ct)
         {
             var uri = @params.TextDocument.Uri;
-            var analysis = EnsureAnalyzed(uri);
+            var analysis = EnsureAnalyzed(uri, out var service);
             if (analysis == null)
                 return Array.Empty<LspProtocol.CompletionItem>();
             int offset = analysis.Lines.PositionToOffset(@params.Position.Line, @params.Position.Character);
-            var result = _service.GetCompletions(UriToPath(uri), offset, ct);
-            return result.Items.Select(ToLspCompletion).ToArray();
+            var result = service.CompleteSnapshot(analysis, offset, ct, ReadOpenText);
+            return result.Items.Select(item => ToLspCompletion(analysis, item)).ToArray();
         }
 
         [JsonRpcMethod("textDocument/hover", UseSingleObjectParameterDeserialization = true)]
@@ -229,11 +245,11 @@ namespace Heddle.LanguageServer
         private LspProtocol.Hover HoverCore(LspProtocol.HoverParams @params)
         {
             var uri = @params.TextDocument.Uri;
-            var analysis = EnsureAnalyzed(uri);
+            var analysis = EnsureAnalyzed(uri, out var service);
             if (analysis == null)
                 return null;
             int offset = analysis.Lines.PositionToOffset(@params.Position.Line, @params.Position.Character);
-            var hover = _service.GetHover(UriToPath(uri), offset);
+            var hover = service.HoverSnapshot(analysis, offset, ReadOpenText);
             if (hover == null)
                 return null;
             return new LspProtocol.Hover(new LspProtocol.MarkupContent("markdown", hover.Markdown),
@@ -249,20 +265,31 @@ namespace Heddle.LanguageServer
         private LspProtocol.Location DefinitionCore(LspProtocol.DefinitionParams @params)
         {
             var uri = @params.TextDocument.Uri;
-            var analysis = EnsureAnalyzed(uri);
+            var analysis = EnsureAnalyzed(uri, out var service);
             if (analysis == null)
                 return null;
             int offset = analysis.Lines.PositionToOffset(@params.Position.Line, @params.Position.Character);
-            var target = _service.GetDefinition(UriToPath(uri), offset);
+            var target = service.DefinitionSnapshot(analysis, offset, ReadOpenText);
             if (target == null)
                 return null;
 
-            var targetText = ReadDocument(target.SourcePath);
-            var targetMap = new Heddle.LanguageServices.LineMap(targetText ?? string.Empty);
-            var (sl, sc) = targetMap.OffsetToPosition(target.Offset);
-            var (el, ec) = targetMap.OffsetToPosition(target.Offset + target.Length);
+            var (sl, sc) = target.Lines.OffsetToPosition(target.Offset);
+            var (el, ec) = target.Lines.OffsetToPosition(target.Offset + target.Length);
             return new LspProtocol.Location(PathToUri(target.SourcePath),
                 new LspProtocol.Range(new LspProtocol.Position(sl, sc), new LspProtocol.Position(el, ec)));
+        }
+
+        private string ReadOpenText(string path)
+        {
+            // VS Code can encode the same file URI differently from PathToUri (e.g. the drive colon).
+            path = Path.GetFullPath(path);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            foreach (var pair in _buffers)
+            {
+                if (string.Equals(UriToPath(pair.Key), path, comparison))
+                    return pair.Value.Text;
+            }
+            return null;
         }
 
         [JsonRpcMethod("textDocument/semanticTokens/full", UseSingleObjectParameterDeserialization = true)]
@@ -280,7 +307,8 @@ namespace Heddle.LanguageServer
         private void ScheduleDebounced(string uri)
         {
             var cts = new CancellationTokenSource();
-            var previous = _debounce.AddOrUpdate(uri, cts, (_, old) =>
+            var token = cts.Token;
+            _debounce.AddOrUpdate(uri, cts, (_, old) =>
             {
                 old.Cancel();
                 old.Dispose();
@@ -290,7 +318,7 @@ namespace Heddle.LanguageServer
             {
                 try
                 {
-                    await Task.Delay(DebounceMs, cts.Token).ConfigureAwait(false);
+                    await Task.Delay(DebounceMs, token).ConfigureAwait(false);
                     AnalyzeAndPublish(uri);
                 }
                 catch (OperationCanceledException)
@@ -299,33 +327,66 @@ namespace Heddle.LanguageServer
             });
         }
 
-        private DocumentAnalysis EnsureAnalyzed(string uri)
+        private DocumentAnalysis EnsureAnalyzed(string uri) => EnsureAnalyzed(uri, out _);
+
+        private DocumentAnalysis EnsureAnalyzed(string uri, out HeddleLanguageService service)
         {
-            if (_service == null || !_buffers.TryGetValue(uri, out var buffer))
-                return _service?.GetAnalysis(UriToPath(uri));
-            var path = UriToPath(uri);
-            var existing = _service.GetAnalysis(path);
-            if (existing != null && existing.Version == buffer.Version && ReferenceEquals(existing.Text, buffer.Text))
-                return existing;
-            return _service.Analyze(path, buffer.Text, buffer.Version);
+            Func<DocumentAnalysis> analyze;
+            lock (_lifecycleGate)
+            {
+                service = _service;
+                if (service == null || !_buffers.TryGetValue(uri, out var buffer))
+                    return null;
+                var path = UriToPath(uri);
+                var existing = service.GetAnalysis(path);
+                if (existing != null && existing.Version == buffer.Version && ReferenceEquals(existing.Text, buffer.Text))
+                    return existing;
+                analyze = service.PrepareAnalysis(path, buffer.Text, buffer.Version);
+            }
+            return analyze();
         }
 
         private void AnalyzeAndPublish(string uri)
         {
-            if (_service == null || !_buffers.TryGetValue(uri, out var buffer))
-                return;
+            HeddleLanguageService service;
+            Func<DocumentAnalysis> analyze;
+            (string Text, int Version) buffer;
+            lock (_lifecycleGate)
+            {
+                service = _service;
+                if (service == null || !_buffers.TryGetValue(uri, out buffer))
+                    return;
+                analyze = service.PrepareAnalysis(UriToPath(uri), buffer.Text, buffer.Version);
+            }
+
+            LspProtocol.Diagnostic[] diagnostics;
+            string failure = null;
             try
             {
-                var analysis = _service.Analyze(UriToPath(uri), buffer.Text, buffer.Version);
-                var diagnostics = analysis.Diagnostics.Select(d => ToLspDiagnostic(analysis, d)).ToArray();
-                PublishDiagnostics(uri, buffer.Version, diagnostics);
+                var analysis = analyze();
+                diagnostics = analysis.Diagnostics.Select(d => ToLspDiagnostic(analysis, d)).ToArray();
             }
-            catch (Exception e) when (!(e is OperationCanceledException))
+            catch (OperationCanceledException)
             {
-                // This runs from notifications and from the debounce timer, where nobody receives an exception:
-                // unreported, the document would keep showing the diagnostics of a version that is gone.
-                LogSink($"Analysis of {uri} failed, so its diagnostics were cleared: {e.GetType().Name}: {e.Message}");
-                PublishDiagnostics(uri, buffer.Version, Array.Empty<LspProtocol.Diagnostic>());
+                return;
+            }
+            catch (Exception e) when (!(e is OutOfMemoryException))
+            {
+                diagnostics = Array.Empty<LspProtocol.Diagnostic>();
+                failure = $"Analysis of {uri} failed, so its diagnostics were cleared: {e.GetType().Name}: {e.Message}";
+            }
+
+            // A settings change replaces the service without changing document versions.
+            // Check both identities and queue the notification under the same lock as
+            // reload and close. A stale failure must not clear current diagnostics either.
+            lock (_lifecycleGate)
+            {
+                if (!ReferenceEquals(service, _service) || !_buffers.TryGetValue(uri, out var current) ||
+                    current.Version != buffer.Version || !ReferenceEquals(current.Text, buffer.Text))
+                    return;
+                if (failure != null)
+                    LogSink(failure);
+                PublishDiagnostics(uri, buffer.Version, diagnostics);
             }
         }
 
@@ -348,7 +409,7 @@ namespace Heddle.LanguageServer
             };
         }
 
-        private static LspProtocol.CompletionItem ToLspCompletion(CompletionItem item)
+        private static LspProtocol.CompletionItem ToLspCompletion(DocumentAnalysis analysis, CompletionItem item)
         {
             int kind = item.Kind switch
             {
@@ -364,7 +425,13 @@ namespace Heddle.LanguageServer
                 Label = item.Label,
                 Kind = kind,
                 Detail = item.Detail,
-                InsertText = item.InsertText
+                InsertText = item.InsertText,
+                TextEdit = item.Replacement is { } edit
+                    ? new LspProtocol.TextEdit(ToRange(analysis, edit.Start, edit.Length), item.InsertText)
+                    : null,
+                AdditionalTextEdits = item.RegionEdit is { BaseStart: int start } paired
+                    ? new[] { new LspProtocol.TextEdit(ToRange(analysis, start, paired.BaseLength), item.Label) }
+                    : null
             };
         }
 
@@ -418,7 +485,15 @@ namespace Heddle.LanguageServer
                 return uri;
             if (uri.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
             {
-                try { return new Uri(uri).LocalPath; }
+                try
+                {
+                    var path = new Uri(uri).LocalPath;
+                    // VS Code escapes the drive colon (file:///c%3A/...), so Uri leaves a leading slash.
+                    if (OperatingSystem.IsWindows() && path.StartsWith('/') &&
+                        Path.IsPathFullyQualified(path.AsSpan(1)))
+                        return Path.GetFullPath(path.Substring(1));
+                    return path;
+                }
                 catch { return uri; }
             }
 
@@ -431,12 +506,6 @@ namespace Heddle.LanguageServer
                 return path;
             try { return new Uri(Path.GetFullPath(path)).AbsoluteUri; }
             catch { return path; }
-        }
-
-        private static string ReadDocument(string path)
-        {
-            try { return File.Exists(path) ? File.ReadAllText(path) : string.Empty; }
-            catch { return string.Empty; }
         }
     }
 }

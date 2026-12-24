@@ -52,11 +52,13 @@ namespace Heddle.Tool.Tests
             }
         }
 
-        [Fact]
-        public void InternalModelOfAReferencedAssemblyWithNoGrantDegradesToObjectAndStillRenders()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void InternalModelOfAReferencedAssemblyWithNoGrantDegradesToObjectAndStillRenders(bool useMetadata)
         {
             string consumer = "Consumer_" + Guid.NewGuid().ToString("N");
-            var result = Build(consumer, passConsumerName: true, grantTo: null);
+            var result = Build(consumer, passConsumerName: true, grantTo: null, useMetadata);
             Assert.Contains("Generate(object model", result.Source);
             Assert.DoesNotContain(result.ModelFullName, result.Source);
             Assert.Contains("public static class", result.Source);
@@ -102,7 +104,7 @@ namespace Heddle.Tool.Tests
             internal string Stdout;
         }
 
-        private BuildResult Build(string consumerName, bool passConsumerName, string grantTo)
+        private BuildResult Build(string consumerName, bool passConsumerName, string grantTo, bool useMetadata = false)
         {
             string ns = "Lib_" + Guid.NewGuid().ToString("N");
             string libraryName = ns;
@@ -126,7 +128,8 @@ namespace Heddle.Tool.Tests
             _byName[libraryName] = loadedLibrary;
 
             string key = "access-" + Guid.NewGuid().ToString("N");
-            string template = "@model(){{" + ns + ".Secret}}\nOwner: @(Owner) level @(Level + 1)\n";
+            string template = (useMetadata ? "" : "@model(){{" + ns + ".Secret}}\n") +
+                "Owner: @(Owner) level @(Level + 1)\n";
             string path = Path.Combine(_dir, key + ".heddle");
             File.WriteAllText(path, template);
             var arguments = new List<string>
@@ -134,7 +137,7 @@ namespace Heddle.Tool.Tests
                 "--project", Path.Combine(_dir, consumerName + ".csproj"), "--root", _dir,
                 "--output-profile", "Text", "--expression-mode", "Native",
                 "--reference", libraryPath,
-                "--template", path + "|" + key + "|||",
+                "--template", path + "|" + key + "||" + (useMetadata ? ns + ".Secret" : "") + "|",
                 "--artifact-out", Path.Combine(_dir, key + ".bin"),
                 "--source-out", Path.Combine(_dir, key + ".g.cs"),
                 "--stamp", Path.Combine(_dir, key + ".txt")

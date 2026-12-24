@@ -24,6 +24,8 @@
   <Import Project="..\..\src\Heddle.Build\build\Heddle.Build.targets" />
 
   <ItemGroup>
+    <!-- Capture reads the source for this build, even with other configurations under obj/. -->
+    <AssemblyMetadata Include="HeddleGeneratedSource" Value="$(IntermediateOutputPath)heddle/Heddle.CompiledForm.g.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="..\tools\SampleCapture.cs" Link="SampleCapture.cs" />
     <ProjectReference Include="..\..\src\Heddle\Heddle.csproj" />
@@ -44,9 +46,8 @@
     <HeddleTemplate Include="templates\report.heddle" ModelType="Heddle.Samples.Codegen.BuildInfo" />
     <!-- The Name item metadatum is an ADDITIONAL import name, not a rename. This partial keeps its
          path-derived key `templates/_banner.heddle` AND answers to `Banner`, which is the spelling report.heddle
-         imports. Precompile="false" makes it import-only: no entry point, no manifest row. This is also the
-         behavioural gate for finding 10 — if the per-item metadata stops flowing from a real csproj again, the
-         import stops resolving and the build fails with HED7011 instead of degrading quietly. -->
+         imports. Precompile="false" retains the raw text for imports without registering a callable template.
+         Losing the alias would make the import fail with HED4009. -->
     <HeddleTemplate Include="templates\_banner.heddle" Name="Banner" Precompile="false" />
   </ItemGroup>
 

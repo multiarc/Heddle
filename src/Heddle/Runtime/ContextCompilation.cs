@@ -77,12 +77,19 @@ namespace Heddle.Runtime
         {
             if (!context.Compiled)
             {
-                foreach (var delayedTemplate in context.DelayedTemplates)
+                try
                 {
-                    delayedTemplate.ForExtension.CompleteInit(delayedTemplate.NewScope, delayedTemplate.ParseContext);
+                    foreach (var delayedTemplate in context.DelayedTemplates)
+                    {
+                        context.Analysis?.CancellationToken.ThrowIfCancellationRequested();
+                        delayedTemplate.ForExtension.CompleteInit(delayedTemplate.NewScope, delayedTemplate.ParseContext);
+                    }
+                    context.Compiled = true;
                 }
-                context.DelayedTemplates.Clear();
-                context.Compiled = true;
+                finally
+                {
+                    context.DelayedTemplates.Clear();
+                }
             }
         }
 
@@ -110,6 +117,8 @@ namespace Heddle.Runtime
                     return;
                 }
 
+                if (context.CompileContext.Analysis != null)
+                    context.CompileContext.Analysis.CSharpTierUsed = true;
                 CompileCSharp(context);
             }
         }
@@ -190,6 +199,11 @@ namespace Heddle.Runtime
                             context.CSharpContext.Methods.First().Position));
                         return;
                     }
+
+                    // Analysis ends at emit. Binding render delegates would try to resolve a
+                    // collectible workspace model in the generated assembly's load context.
+                    if (context.CompileContext.Analysis != null)
+                        return;
 
                     context.CSharpContext.CompiledAssembly =
                         Assembly.Load(codeStream.ToArray(), symbolStream.ToArray());

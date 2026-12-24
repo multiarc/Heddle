@@ -77,6 +77,25 @@ namespace Heddle.Runtime.Expressions
             return true;
         }
 
+        /// <summary>Bind once for props and slots. A null converter means that the boxed value already fits.</summary>
+        internal static Func<object, object> BuildNumericConvert(Type source, Type target)
+        {
+            var sourceUnderlying = Nullable.GetUnderlyingType(source) ?? source;
+            var targetUnderlying = Nullable.GetUnderlyingType(target) ?? target;
+            if (sourceUnderlying != targetUnderlying && NumericPromotion.IsImplicitNumeric(sourceUnderlying, targetUnderlying))
+                return raw => raw == null ? null : Widen(raw, targetUnderlying);
+            return null;
+        }
+
+        private static object Widen(object value, Type target)
+        {
+            // IConvertible on Char rejects Single, Double and Decimal. Its UTF-16 code unit can
+            // widen to every numeric target that the language accepts for Char.
+            if (value is char c)
+                value = (ushort)c;
+            return Convert.ChangeType(value, target, CultureInfo.InvariantCulture);
+        }
+
         /// <summary>
         /// Performs the runtime value conversion for an already-validated conversion: numeric widenings change
         /// the boxed value's type (to the target's underlying), everything else passes through unchanged (a
@@ -91,7 +110,7 @@ namespace Heddle.Runtime.Expressions
             if (sourceUnderlying != targetUnderlying &&
                 NumericPromotion.IsImplicitNumeric(sourceUnderlying, targetUnderlying))
             {
-                return Convert.ChangeType(value, targetUnderlying, CultureInfo.InvariantCulture);
+                return Widen(value, targetUnderlying);
             }
 
             return value;

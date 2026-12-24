@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Generic;
+using Antlr4.Runtime;
+using Heddle.Language;
 
 namespace Heddle.LanguageServices.Completion
 {
@@ -9,7 +12,6 @@ namespace Heddle.LanguageServices.Completion
         ExpressionPosition,
         MemberOfPrefix,
         RootMembers,
-        NamedArgument,
 
         /// <summary>A call-body region-override position — <c>@feed(){{ @% &lt;│ %@ }}</c>.
         /// <see cref="CompletionContext.CallName"/> carries the enclosing call's name; the provider offers the
@@ -19,18 +21,21 @@ namespace Heddle.LanguageServices.Completion
 
     internal readonly struct CompletionContext
     {
-        public CompletionContext(CompletionContextKind kind, string[] prefix, bool rootReference, string callName)
+        public CompletionContext(CompletionContextKind kind, string[] prefix, bool rootReference, string callName,
+            int callOffset = -1)
         {
             Kind = kind;
             Prefix = prefix;
             RootReference = rootReference;
             CallName = callName;
+            CallOffset = callOffset;
         }
 
         public CompletionContextKind Kind { get; }
         public string[] Prefix { get; }
         public bool RootReference { get; }
         public string CallName { get; }
+        public int CallOffset { get; }
 
         public static readonly CompletionContext None =
             new CompletionContext(CompletionContextKind.None, null, false, null);
@@ -42,216 +47,99 @@ namespace Heddle.LanguageServices.Completion
     /// </summary>
     internal static class ContextDetector
     {
-        internal static CompletionContext Detect(DocumentAnalysis analysis, int offset, out string[] passedProps)
+        internal static CompletionContext Detect(DocumentAnalysis analysis, int offset)
         {
-            passedProps = Array.Empty<string>();
-            var text = analysis.Text;
-            if (offset < 0) offset = 0;
-            if (offset > text.Length) offset = text.Length;
+            // A parsed fill header takes precedence over call-like text in a comment.
+            if (analysis.VisibleRegionBases != null)
+                foreach (var header in analysis.RegionReferences)
+                    if (header.Offset == offset && analysis.References.TryGetValue(header.Call, out var owner))
+                        return new CompletionContext(CompletionContextKind.RegionOverride, null, false,
+                            analysis.Text.Substring(header.Call, owner.ReferenceLength), header.Call);
+            return AtIdentifier(analysis.Text, offset);
+        }
 
-            int i = offset - 1;
-            while (i >= 0 && (text[i] == ' ' || text[i] == '\t'))
-                i--;
-
-            if (i >= 0 && text[i] == '.')
+        // Completion and hover share one significant-token lookup. Whitespace,
+        // comments and punctuation inside literals cannot hide or invent a dot.
+        internal static CompletionContext AtIdentifier(string text, int offset)
+        {
+            if (offset < 0 || offset > text.Length)
+                return CompletionContext.None;
+            var lexer = new HeddleLexer(new AntlrInputStream(text));
+            lexer.RemoveErrorListeners();
+            int last = 0, lastStart = -1, depth = 0;
+            try
             {
-                var (prefix, rootRef) = ReadPathBefore(text, i);
-                return new CompletionContext(CompletionContextKind.MemberOfPrefix, prefix, rootRef, null);
-            }
-
-            if (i >= 1 && text[i] == ':' && text[i - 1] == ':')
-                return new CompletionContext(CompletionContextKind.RootMembers, null, true, null);
-
-            if (TryFindEnclosingCall(text, offset, out var callName, out var openParen))
-            {
-                var defProps = FindDefinitionProps(analysis, callName);
-                if (defProps != null && AtArgumentBoundary(text, offset, openParen, out passedProps))
-                    return new CompletionContext(CompletionContextKind.NamedArgument, null, false, callName);
-                return new CompletionContext(CompletionContextKind.ExpressionPosition, null, false, callName);
-            }
-
-            // Region-override position: '<' anchor in a definition body override ({{ … }} of '@name(...)').
-            // Guard keeps plain HTML tags in body text from triggering it.
-            {
-                int w = i;
-                while (w >= 0 && (char.IsLetterOrDigit(text[w]) || text[w] == '_'))
-                    w--;
-                if (w >= 0 && text[w] == '<' && CompletionText.PrecededByOverrideAnchor(text, w))
+                for (var token = lexer.NextToken(); token.Type != TokenConstants.EOF; token = lexer.NextToken())
                 {
-                    var callee = FindEnclosingCallBodyName(text, w);
-                    if (!string.IsNullOrEmpty(callee))
-                        return new CompletionContext(CompletionContextKind.RegionOverride, null, false, callee);
+                    if (token.StartIndex >= offset)
+                        break;
+                    if (token.Channel != TokenConstants.DefaultChannel || token.Type == HeddleLexer.WS)
+                        continue;
+                    if (token.Type == HeddleLexer.OUT_PARAMSTART) depth++;
+                    if (token.Type == HeddleLexer.OUT_PARAMEND && depth > 0) depth--;
+                    last = token.Type;
+                    lastStart = token.StartIndex;
                 }
             }
-
-            if (i >= 0 && text[i] == '@')
+            catch (InvalidOperationException)
+            {
+                return CompletionContext.None;
+            }
+            if (last == HeddleLexer.MEMBER_P)
+            {
+                var (prefix, rootRef, start) = ReadPathBefore(text, lastStart);
+                return new CompletionContext(CompletionContextKind.MemberOfPrefix, prefix, rootRef, null, start);
+            }
+            if (last == HeddleLexer.ROOT_REF)
+                return new CompletionContext(CompletionContextKind.RootMembers, null, true, null);
+            if (depth > 0)
+                return new CompletionContext(CompletionContextKind.ExpressionPosition, null, false, null);
+            if (last is HeddleLexer.OUT or HeddleLexer.DELIM or HeddleLexer.DEF_OUT)
                 return new CompletionContext(CompletionContextKind.CallableNames, null, false, null);
-            if (i >= 0 && text[i] == ':' && (i == 0 || text[i - 1] != ':'))
-                return new CompletionContext(CompletionContextKind.CallableNames, null, false, null);
-
             return CompletionContext.None;
         }
 
-        /// <summary>The name of the call whose <c>{{ … }}</c> body encloses
-        /// <paramref name="position"/>, or null. Scans backwards balancing <c>}}</c>/<c>{{</c> pairs; the
-        /// unbalanced enclosing <c>{{</c> must follow a <c>@name(...)</c> call shape.</summary>
-        private static string FindEnclosingCallBodyName(string text, int position)
+        private static (string[] segments, bool rootRef, int start) ReadPathBefore(string text, int dotIndex)
         {
-            int bodyDepth = 0;
-            for (int i = position - 1; i >= 1; i--)
+            // The grammar permits whitespace, comments and escaped identifiers
+            // between hops. Only a path ending at this dot is a usable prefix.
+            var lexer = new HeddleLexer(new AntlrInputStream(text.Substring(0, dotIndex + 1)));
+            lexer.RemoveErrorListeners();
+            var segments = new List<string>();
+            int start = -1;
+            bool root = false, expectName = true;
+            try
             {
-                if (text[i] == '}' && text[i - 1] == '}')
+                for (var token = lexer.NextToken(); token.Type != TokenConstants.EOF; token = lexer.NextToken())
                 {
-                    bodyDepth++;
-                    i--;
-                    continue;
-                }
-
-                if (text[i] == '{' && text[i - 1] == '{')
-                {
-                    if (bodyDepth > 0)
-                    {
-                        bodyDepth--;
-                        i--;
+                    if (token.Channel != TokenConstants.DefaultChannel || token.Type == HeddleLexer.WS)
                         continue;
-                    }
-
-                    // The enclosing body open. It must directly follow a '@name(...)' call (whitespace allowed).
-                    int j = i - 2;
-                    while (j >= 0 && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r' || text[j] == '\n'))
-                        j--;
-                    if (j < 0 || text[j] != ')')
-                        return null;
-                    int parenDepth = 1;
-                    j--;
-                    while (j >= 0 && parenDepth > 0)
+                    if (token.Type == HeddleLexer.MEMBER_P && !expectName)
                     {
-                        if (text[j] == ')') parenDepth++;
-                        else if (text[j] == '(') parenDepth--;
-                        j--;
+                        if (token.StartIndex == dotIndex)
+                            return (segments.ToArray(), root, start);
+                        expectName = true;
                     }
-
-                    if (parenDepth != 0)
-                        return null;
-                    var name = ReadNameBefore(text, j + 1, out bool sigil);
-                    return sigil && name.Length != 0 ? name : null;
-                }
-            }
-
-            return null;
-        }
-
-        private static (string[] segments, bool rootRef) ReadPathBefore(string text, int dotIndex)
-        {
-            int end = dotIndex; // exclusive of the '.'
-            int start = end;
-            while (start > 0)
-            {
-                char c = text[start - 1];
-                if (char.IsLetterOrDigit(c) || c == '_' || c == '.')
-                    start--;
-                else
-                    break;
-            }
-
-            bool rootRef = start >= 2 && text[start - 1] == ':' && text[start - 2] == ':';
-            var raw = text.Substring(start, end - start);
-            var segments = raw.Length == 0 ? Array.Empty<string>() : raw.Split('.');
-            return (segments, rootRef);
-        }
-
-        private static bool TryFindEnclosingCall(string text, int offset, out string callName, out int openParen)
-        {
-            callName = null;
-            openParen = -1;
-            int depth = 0;
-            for (int i = offset - 1; i >= 0; i--)
-            {
-                char c = text[i];
-                if (c == '}' || c == '{')
-                    return false; // do not scan across a body boundary
-                if (c == ')')
-                    depth++;
-                else if (c == '(')
-                {
-                    if (depth == 0)
+                    else if (expectName && token.Type is HeddleLexer.ID or HeddleLexer.THIS)
                     {
-                        openParen = i;
-                        callName = ReadNameBefore(text, i, out bool sigil);
-                        return sigil; // must be a '@name(' or '@(' construct
+                        if (segments.Count == 0)
+                            start = token.StartIndex;
+                        segments.Add(token.Text.Trim());
+                        expectName = false;
                     }
-
-                    depth--;
+                    else
+                    {
+                        segments.Clear();
+                        root = token.Type == HeddleLexer.ROOT_REF;
+                        expectName = true;
+                    }
                 }
             }
-
-            return false;
-        }
-
-        private static string ReadNameBefore(string text, int parenIndex, out bool sigil)
-        {
-            int start = parenIndex;
-            while (start > 0)
+            catch (InvalidOperationException)
             {
-                char c = text[start - 1];
-                if (char.IsLetterOrDigit(c) || c == '_')
-                    start--;
-                else
-                    break;
+                // Incomplete lexer modes cannot establish a prefix.
             }
-
-            var name = text.Substring(start, parenIndex - start);
-            sigil = start > 0 && text[start - 1] == '@';
-            return name;
-        }
-
-        private static System.Collections.Generic.IReadOnlyList<PropInfo> FindDefinitionProps(
-            DocumentAnalysis analysis, string callName)
-        {
-            if (string.IsNullOrEmpty(callName))
-                return null;
-            foreach (var definition in analysis.Definitions)
-            {
-                if (definition.Name == callName && definition.Props.Count > 0)
-                    return definition.Props;
-            }
-
-            return null;
-        }
-
-        private static bool AtArgumentBoundary(string text, int offset, int openParen, out string[] passedProps)
-        {
-            var props = new System.Collections.Generic.List<string>();
-            int i = offset - 1;
-            while (i > openParen && (text[i] == ' ' || text[i] == '\t'))
-                i--;
-            bool boundary = i == openParen || (i > openParen && text[i] == ',');
-
-            var region = text.Substring(openParen + 1, Math.Max(0, offset - openParen - 1));
-            foreach (var part in region.Split(','))
-            {
-                int colon = part.IndexOf(':');
-                if (colon > 0)
-                {
-                    var name = part.Substring(0, colon).Trim();
-                    if (name.Length > 0 && IsIdentifier(name))
-                        props.Add(name);
-                }
-            }
-
-            passedProps = props.ToArray();
-            return boundary;
-        }
-
-        private static bool IsIdentifier(string s)
-        {
-            foreach (var c in s)
-            {
-                if (!char.IsLetterOrDigit(c) && c != '_')
-                    return false;
-            }
-
-            return s.Length > 0;
+            return (Array.Empty<string>(), false, -1);
         }
     }
 }

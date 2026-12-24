@@ -17,6 +17,8 @@ namespace Heddle.Data
     /// </summary>
     public sealed class RenderBudget
     {
+        internal RenderBudget Snapshot() => (RenderBudget)MemberwiseClone();
+
         /// <summary>Maximum cumulative UTF-16 characters accepted by the render sink across the whole
         /// <c>Generate</c> call (chars, not bytes — counted before any UTF-8 transcode, uniform across the string,
         /// <c>TextWriter</c>, and <c>IBufferWriter</c> sinks). <c>null</c> = unbounded.</summary>

@@ -50,6 +50,9 @@ namespace Heddle.Build.Tasks
         /// <summary>The resolved <c>Heddle.dll</c> reference the version lock checks the host against.</summary>
         public string EngineReference { get; set; }
 
+        /// <summary>The resolved NuGet version, when the engine came from a package.</summary>
+        public string EnginePackageVersion { get; set; }
+
         /// <summary>Response <c>--build-version</c>; defaults to this task assembly's version (the
         /// <c>Heddle.Build</c> package version).</summary>
         public string BuildVersion { get; set; }
@@ -239,6 +242,7 @@ namespace Heddle.Build.Tasks
                         Add(args, "--reference", ItemPath(image));
                 if (!string.IsNullOrEmpty(EngineReference))
                     Add(args, "--engine-reference", EngineReference);
+                AddIfPresent(args, "--engine-package-version", EnginePackageVersion);
                 if (ProbeJson != null)
                     Add(args, "--probe", ProbeJson);
                 else if (StubsOnly != null)

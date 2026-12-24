@@ -78,7 +78,11 @@ namespace Heddle.Demo.Wasm
                     Label = item.Label,
                     Kind = KindName(item.Kind),
                     Detail = item.Detail,
-                    InsertText = item.InsertText
+                    InsertText = item.InsertText,
+                    ReplaceStart = item.Replacement?.Start,
+                    ReplaceLength = item.Replacement?.Length,
+                    BaseStart = item.RegionEdit?.BaseStart,
+                    BaseLength = item.RegionEdit?.BaseLength
                 });
             }
 

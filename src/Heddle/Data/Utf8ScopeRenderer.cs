@@ -9,8 +9,7 @@ namespace Heddle.Data
     /// <see cref="IUtf8ScopeRenderer"/> over a host-supplied <see cref="IBufferWriter{T}"/> of <see cref="byte"/>,
     /// producing UTF-8. Write-through into writer-provided spans; the writer is never completed,
     /// flushed, or disposed — the host owns its lifecycle (e.g. a <c>PipeWriter</c> the host later
-    /// <c>FlushAsync</c>es). Single render ownership: not thread-safe; a new instance is constructed per render, so the
-    /// lazy <see cref="Encoder"/> is per-render.
+    /// <c>FlushAsync</c>es). Each instance belongs to one render.
     /// </summary>
     public sealed class Utf8ScopeRenderer : IUtf8ScopeRenderer, IEncoderCarrier
     {
@@ -18,11 +17,20 @@ namespace Heddle.Data
         private const int MaxUtf8SizeHint = 16 * 1024;
 
         private readonly IBufferWriter<byte> _writer;
-        private Encoder _encoder;   // Carries trailing high surrogate between chunks in chunked mode.
         private TextEncoder _outputEncoder;   // HTML encoder from render entry point (legacy: null).
 
-        public Utf8ScopeRenderer(IBufferWriter<byte> writer)
+        // Standalone Render calls are complete inputs. The template owns a continuous
+        // sequence and calls Complete once, even when its final write is a lone surrogate.
+        private readonly bool _continuous;
+        private char _pendingHigh;
+
+        public Utf8ScopeRenderer(IBufferWriter<byte> writer) : this(writer, false)
         {
+        }
+
+        internal Utf8ScopeRenderer(IBufferWriter<byte> writer, bool continuous)
+        {
+            _continuous = continuous;
             _writer = writer ?? throw new ArgumentNullException(nameof(writer));
         }
 
@@ -40,8 +48,32 @@ namespace Heddle.Data
         {
             if (data.IsEmpty)
                 return;
+            if (_continuous)
+            {
+                if (_pendingHigh != 0)
+                {
+                    if (char.IsLowSurrogate(data[0]))
+                    {
+                        ReadOnlySpan<char> pair = stackalloc char[] { _pendingHigh, data[0] };
+                        _pendingHigh = default;
+                        RenderSingle(pair);
+                        data = data.Slice(1);
+                        if (data.IsEmpty)
+                            return;
+                    }
+                    else
+                        Complete();
+                }
+                if (char.IsHighSurrogate(data[data.Length - 1]))
+                {
+                    _pendingHigh = data[data.Length - 1];
+                    data = data.Slice(0, data.Length - 1);
+                    if (data.IsEmpty)
+                        return;
+                }
+            }
             // UTF-8 worst case: 3 bytes per UTF-16 unit; single call handles surrogates atomically.
-            if (data.Length * 3 <= MaxUtf8SizeHint)
+            if (data.Length <= MaxUtf8SizeHint / 3)
                 RenderSingle(data);
             else
                 RenderChunked(data);
@@ -51,8 +83,17 @@ namespace Heddle.Data
         {
             if (utf8.IsEmpty)
                 return;
+            Complete();
             // Direct copy: compiler guarantees valid UTF-8, no validation needed.
             BuffersExtensions.Write(_writer, utf8);
+        }
+
+        internal void Complete()
+        {
+            if (_pendingHigh == 0)
+                return;
+            _pendingHigh = default;
+            RenderSingle("\uFFFD".AsSpan());
         }
 
         private void RenderSingle(ReadOnlySpan<char> chars)
@@ -76,42 +117,16 @@ namespace Heddle.Data
 
         private void RenderChunked(ReadOnlySpan<char> chars)
         {
-            // The stateful Encoder is the only correct chunking tool: converting slices independently corrupts any
-            // surrogate pair straddling a boundary. Each iteration passes the whole remaining tail with flush: true,
-            // so only the iteration consuming the true end of input acts on flush and no state outlives the loop.
-            _encoder = _encoder ?? Encoding.UTF8.GetEncoder();
-#if NET8_0_OR_GREATER
-            while (true)
+            // Keep each span within the writer hint. A trailing high surrogate belongs
+            // to the next chunk so a valid scalar always reaches RenderSingle intact.
+            const int chunk = MaxUtf8SizeHint / 3;
+            while (chars.Length > chunk)
             {
-                Span<byte> span = _writer.GetSpan(MaxUtf8SizeHint);   // GetSpan contract: ≥ hint bytes.
-                _encoder.Convert(chars, span, flush: true,
-                    out int charsUsed, out int bytesUsed, out bool completed);
-                _writer.Advance(bytesUsed);                            // Advance before next GetSpan.
-                if (completed)
-                    break;
-                chars = chars.Slice(charsUsed);
+                int count = char.IsHighSurrogate(chars[chunk - 1]) ? chunk - 1 : chunk;
+                RenderSingle(chars.Slice(0, count));
+                chars = chars.Slice(count);
             }
-#else
-            while (true)
-            {
-                Span<byte> span = _writer.GetSpan(MaxUtf8SizeHint);   // GetSpan contract: ≥ hint bytes.
-                int charsUsed, bytesUsed;
-                bool completed;
-                unsafe
-                {
-                    fixed (char* c = chars)
-                    fixed (byte* b = span)
-                    {
-                        _encoder.Convert(c, chars.Length, b, span.Length, flush: true,
-                            out charsUsed, out bytesUsed, out completed);
-                    }
-                }
-                _writer.Advance(bytesUsed);                            // Advance before next GetSpan.
-                if (completed)
-                    break;
-                chars = chars.Slice(charsUsed);
-            }
-#endif
+            RenderSingle(chars);
         }
     }
 }

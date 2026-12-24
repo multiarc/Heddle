@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Heddle.Data;
 using Heddle.Precompiled;
 using Heddle.Runtime;
 using Heddle.TestCorpus;
@@ -50,6 +51,157 @@ namespace Heddle.Tests
                 if (string.Equals(row.Name, name, StringComparison.Ordinal))
                     return row;
             throw new InvalidOperationException("No intent row names '" + name + "'.");
+        }
+
+        [Fact]
+        public void StrictReplayReleasesEarlierSiblingsWhenCompilationAborts()
+        {
+            DisposalWitnessExtension.Register();
+            const string text = "@p1witness()@toUpper(this)";
+            var options = new TemplateOptions();
+            using var recording = CompiledFormHarness.BuildRecording(text, options, typeof(string), out var context);
+            Assert.True(recording.CompileResult.Success, recording.CompileResult.ToString());
+            var artifact = context.FormRecord.ToArtifact("test", "test", "strict.heddle", ContentHash.HashText(text),
+                null, null, typeof(string), false, false, "Html", "Native", options.TrimDirectiveLines);
+            recording.Dispose();
+            DisposalWitnessExtension.Reset();
+            var entry = CompiledFormHarness.LoaderRow(artifact);
+            options.PrecompiledStrictLoad = true;
+            options.Functions = CompiledFormHarness.LateBoundFunctions();
+            for (int attempt = 1; attempt <= 2; attempt++)
+            {
+                Assert.Throws<PrecompiledStrictLoadException>(() => entry.GetStrategy(options));
+                Assert.Equal(attempt, DisposalWitnessExtension.CreatedCount);
+                Assert.Equal(attempt, DisposalWitnessExtension.DisposedCount);
+                Assert.Equal(0, DisposalWitnessExtension.DoubleDisposeCount);
+            }
+        }
+
+        [Theory]
+        [InlineData("@(this){{placeholder}}", "%3Cx%3E")]
+        [InlineData("@for(10){{@if(false){{never}}}}", "")]
+        public void EmbeddedPartialValuesUseTheRenderingRequestsPolicy(string child, string expected)
+        {
+            string root = FileWatcherTestSupport.NewTempDir();
+            try
+            {
+                System.IO.File.WriteAllText(System.IO.Path.Combine(root, "child.heddle"), child);
+                const string text = "@%<box>{{@out()}} :: object%@\n@box(this){{@partial(){{child}}}}";
+                var options = new TemplateOptions("parent") { RootPath = root, FileNamePostfix = ".heddle" };
+                using var recording = CompiledFormHarness.BuildRecording(text, options, typeof(string), out var context);
+                Assert.True(recording.CompileResult.Success, recording.CompileResult.ToString());
+                var artifact = context.FormRecord.ToArtifact("test", "test", "parent.heddle", ContentHash.HashText(text),
+                    null, null, typeof(string), false, false, "Html", "Native", options.TrimDirectiveLines);
+                var entry = CompiledFormHarness.LoaderRow(artifact);
+                var strategy = entry.GetStrategy(options);
+                Assert.NotNull(strategy);
+                using var encoded = new HeddleTemplate(strategy, encoder: System.Text.Encodings.Web.UrlEncoder.Default);
+                Assert.Equal(expected, encoded.Generate("<x>").Trim());
+                using var limited = new HeddleTemplate(strategy, renderBudget: new RenderBudget
+                {
+                    MaxRenderTime = TimeSpan.Zero
+                });
+                Assert.Throws<Heddle.Exceptions.TemplateRenderBudgetException>(() => limited.Generate("<x>"));
+            }
+            finally
+            {
+                FileWatcherTestSupport.CleanupDir(root);
+            }
+        }
+
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        public void FailedReplayReleasesExecutableSiblings(bool delayed, bool refusal)
+        {
+            DisposalWitnessExtension.Register();
+            ReentrantPublishExtension.Register();
+            string source = refusal ? "@shroud(){{@p1witness()}}@p1reentrant()"
+                : delayed ? "@p1witness()@p1reentrant()" : "@p1witness()@profile(){{html@p1reentrant()}}";
+            var options = new TemplateOptions();
+            using var recording = CompiledFormHarness.BuildRecording(source, options, typeof(string), out var context);
+            Assert.True(recording.CompileResult.Success, recording.CompileResult.ToString());
+            var artifact = context.FormRecord.ToArtifact("test", "test", "invalid.heddle", ContentHash.HashText(source),
+                null, null, typeof(string), false, false, "Html", "Native", options.TrimDirectiveLines);
+            recording.Dispose();
+            DisposalWitnessExtension.Reset();
+            try
+            {
+                ReentrantPublishExtension.FailCompletion = delayed;
+                if (!delayed)
+                    ReentrantPublishExtension.OnRender = () => throw new InvalidOperationException("replay");
+                var entry = CompiledFormHarness.LoaderRow(artifact);
+                Assert.Null(entry.GetStrategy(options));
+                Assert.Equal(1, DisposalWitnessExtension.CreatedCount);
+                Assert.Equal(1, DisposalWitnessExtension.DisposedCount);
+                Assert.Equal(0, DisposalWitnessExtension.DoubleDisposeCount);
+            }
+            finally
+            {
+                ReentrantPublishExtension.FailCompletion = false;
+                ReentrantPublishExtension.OnRender = null;
+            }
+        }
+
+        [Theory]
+        [InlineData("", "")]
+        [InlineData("literal", "literal")]
+        [InlineData("@(this)", "x")]
+        public void MaterializationReleasesRemovedDirectiveResourcesOnce(string output, string expected)
+        {
+            DisposalWitnessExtension.Register();
+            string text = "@profile(){{html@p1witness()}}" + output;
+            var options = new TemplateOptions();
+            using var template = CompiledFormHarness.BuildRecording(text, options, typeof(string), out var context);
+            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+            var artifact = context.FormRecord.ToArtifact("test", "test", "empty.heddle", ContentHash.HashText(text),
+                null, null, typeof(string), false, false, "Html", "Native", options.TrimDirectiveLines);
+            template.Dispose();
+            DisposalWitnessExtension.Reset();
+            var entry = CompiledFormHarness.LoaderRow(artifact);
+            using (var loaded = new HeddleTemplate(entry.GetStrategy(options)))
+            {
+                Assert.Equal(output.Length == 0, loaded.Empty);
+                Assert.Equal(expected, loaded.Generate("x"));
+                Assert.Equal(expected, loaded.Generate("x"));
+            }
+            Assert.Equal(1, DisposalWitnessExtension.CreatedCount);
+            Assert.Equal(1, DisposalWitnessExtension.DisposedCount);
+            Assert.Equal(0, DisposalWitnessExtension.DoubleDisposeCount);
+        }
+
+        [Theory]
+        [InlineData("", "")]
+        [InlineData("literal", "literal")]
+        [InlineData("@if(true){{@%<card(style: string = \"plain\")>{{@(style)}} :: object%@ @card(style: \"A\")}}" +
+                    "@if(true){{@%<card(color: string = \"plain\")>{{@(color)}} :: object%@ @card(color: \"B\")}}", "A B")]
+        [InlineData("@for(3){{@int(out()){{D2}}}}", "000102")]
+        [InlineData("@%<leaf>{{html}} :: object%@\n@%<outer>{{@leaf()}} :: object%@\n@%<wrapped>{{@profile(){{@outer()}}@outer()}} :: object%@\n@wrapped()", "html")]
+        [InlineData("@%<leaf>{{html}} :: object%@\n@%<outer>{{@leaf()}} :: object%@\n@%<wrapped>{{@(this){{@profile(){{@outer()}}}}@outer()}} :: object%@\n@wrapped(this)", "&lt;x&gt;html")]
+        [InlineData("@(this){{placeholder}}", "&lt;x&gt;")]
+        [InlineData("@% <box>{{@out()}} :: object %@\n@box(this){{@for(3){{@out()}}}}", "012")]
+        [InlineData("@% <box(out:: long)>{{@out(1)}} :: object %@\n@box(this){{@(this + 1)}}", "2")]
+        [InlineData("@for(range(2147483646,2147483647,2)){{@out()}}", "2147483646")]
+        public void BodyAndValueSemanticsSurviveCompiledFormRoundTrip(string text, string expected)
+        {
+            var options = new TemplateOptions
+            {
+                OutputProfile = OutputProfile.Html,
+                RenderBudget = new RenderBudget { MaxOutputChars = 32, MaxRenderTime = TimeSpan.FromSeconds(1) }
+            };
+            using var template = CompiledFormHarness.BuildRecording(text, options, typeof(string), out var context);
+            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+            Assert.Equal(text.Length == 0, template.Empty);
+            Assert.Equal(expected, template.Generate("<x>").Trim());
+
+            var artifact = context.FormRecord.ToArtifact("test", "test", "body.heddle", ContentHash.HashText(text),
+                null, null, typeof(string), false, false, "Html", "Native", options.TrimDirectiveLines);
+            var strategy = CompiledFormHarness.LoaderRow(artifact).GetStrategy(options);
+            Assert.NotNull(strategy);
+            using var loaded = new HeddleTemplate(strategy, renderBudget: options.RenderBudget);
+            Assert.Equal(template.Empty, loaded.Empty);
+            Assert.Equal(expected, loaded.Generate("<x>").Trim());
         }
 
         [Theory]

@@ -9,6 +9,44 @@ using Heddle.Language.Expressions;
 using Heddle.Strings.Core;
 
 namespace Heddle.Language {
+    // Shared only by the contexts of one editor parse. Imported files have their own
+    // coordinate spaces, so only sites written in the document being edited are recorded.
+    internal sealed class NavigationSites
+    {
+        internal IReadOnlyList<string> VisibleRegionBases;
+        internal readonly List<(BlockPosition Span, string Path)> Imports = new();
+        internal readonly List<(int Owner, BlockPosition Body, string Path)> Partials = new();
+        internal readonly List<(int Offset, int Length, BlockPosition Target, ParseContext Owner)> Headers = new();
+        internal readonly List<(int Offset, int Length, int Call)> RegionReferences = new();
+        internal readonly Dictionary<int, (string Component, RegionDeclaration Region)> RegionDeclarations = new();
+
+        internal readonly Dictionary<int, MemberReceiver> Receivers = new();
+        internal readonly struct MemberReceiver
+        {
+            internal MemberReceiver(string[] path, bool root, int start, BlockPosition? target)
+            {
+                Path = path;
+                Root = root;
+                Start = start;
+                Target = target;
+            }
+
+            internal readonly string[] Path;
+            internal readonly bool Root;
+            internal readonly int Start;
+            internal readonly BlockPosition? Target;
+        }
+        internal readonly List<BlockPosition> Functions = new();
+        internal readonly List<BlockPosition> PropReads = new();
+
+        // Parse-time only. Record the bodies actually entered, before a later import can
+        // replace them with isolation copies lacking the source tokens and child lists.
+        internal readonly Dictionary<DefinitionItem, List<(string Name, int Offset)>> FillReads = new();
+        internal readonly Dictionary<int, ExprNode> ReceiverExpressions = new();
+        internal readonly List<ParseContext> LocalBodies = new();
+        internal readonly Dictionary<ParseContext, int> DeclarationOffsets = new();
+    }
+
     public class ParseContext {
         private readonly int _offset;
 
@@ -22,6 +60,8 @@ namespace Heddle.Language {
         
         public IEnumerable<ParseContext> SubContexts => _subContexts;
 
+        internal NavigationSites Navigation { get; }
+
         internal ParseContext(ParseContext parentContext = null, int offset = 0, bool provideLanguageFeatures = false)
             : this(parentContext, offset, provideLanguageFeatures, true)
         {
@@ -30,6 +70,8 @@ namespace Heddle.Language {
         private ParseContext(ParseContext parentContext, int offset, bool provideLanguageFeatures, bool inheritDefinitions) {
             _inDefintionContext = (parentContext?.InDefinition ?? false) || (parentContext?._inDefintionContext ?? false);
             ProvideLanguageFeatures = provideLanguageFeatures || (parentContext?.ProvideLanguageFeatures ?? false);
+            if (ProvideLanguageFeatures)
+                Navigation = parentContext?.Navigation ?? new NavigationSites();
             _offset = offset;
             DefinitionsBlock = new DefinitionBlock(inheritDefinitions ? parentContext?.DefinitionsBlock : null);
             _outputChains = new List<OutputChain>();
@@ -47,6 +89,10 @@ namespace Heddle.Language {
 
         /// <summary>The absolute document-space UTF-16 offset this context's tokens are keyed from.</summary>
         internal int AbsoluteOffset => _offset;
+
+        // The text compiled for a body omits hidden tokens. Its editor span
+        // belongs to the original source, including comments and whitespace.
+        internal int SourceLength { get; set; }
 
         /// <summary>
         /// Import-provenance marker: non-null while this context (or an ancestor) is the parse
@@ -585,7 +631,8 @@ namespace Heddle.Language {
                         modelType?.GetText()?.Trim(),
                         GetAbsoluteBlockPosition(context),
                         baseNotFound,
-                        OriginIdentity));
+                        OriginIdentity,
+                        defBase.ID().Symbol.StartIndex));
                 }
 
                 return item;

@@ -16,6 +16,7 @@ Heddle.LanguageServices.Tests.ModelAssemblyReloadTests
 Heddle.LanguageServices.Tests.PositionMappingTests
 Heddle.LanguageServices.Tests.ProtocolContractTests
 Heddle.LanguageServices.Tests.RegionProjectionTests
+Heddle.LanguageServices.Tests.RegionVisibilityTests
 Heddle.LanguageServices.Tests.RenderPathTests
 Heddle.LanguageServices.Tests.RequestResilienceTests
 Heddle.LanguageServices.Tests.ServerLifecycleTests

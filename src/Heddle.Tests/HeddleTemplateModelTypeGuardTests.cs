@@ -11,12 +11,59 @@ namespace Heddle.Tests
     /// The model-type guard. A wrong-typed model is refused with "Type mismatch. Need X but got Y"
     /// in every configuration — without it the value reaches the compiled accessor's cast and escapes as a
     /// raw <see cref="InvalidCastException"/>, which is not the shape any other render fault has.
-    /// The precompiled adapter is still skipped: it binds a strategy
-    /// directly and has no compile-time model type to check against.
+    /// Untyped precompiled adapters accept any model. Typed entries check the manifest model.
     /// </summary>
     public class HeddleTemplateModelTypeGuardTests
     {
         public class Flag { public bool A { get; set; } }
+
+        [Fact]
+        public void RecompilingByTypeRetainsTheCallersEffectiveProfile()
+        {
+            var options = new TemplateOptions { OutputProfile = OutputProfile.Text };
+            var context = new CompileContext(options, typeof(string)) { OutputProfile = OutputProfile.Html };
+            using var template = new HeddleTemplate("@(this)", context);
+            Assert.Equal("&lt;", template.Generate("<"));
+            Assert.True(template.Recompile(typeof(string)).Success);
+            Assert.Equal("&lt;", template.Generate("<"));
+        }
+
+        [Fact]
+        public void InlineCompilePublishesSuccessAndFailure()
+        {
+            using var template = new HeddleTemplate();
+            var failure = template.Compile("@(Missing)", typeof(Flag));
+            Assert.False(failure.Success);
+            Assert.Same(failure, template.CompileResult);
+            Assert.Throws<TemplateCompileException>(() => template.Generate(new Flag()));
+            var success = template.Compile("ok");
+            Assert.True(success.Success);
+            Assert.Same(success, template.CompileResult);
+        }
+
+        [Fact]
+        public void TypeOnlyRecompileRetainsBoundEncoderAfterOptionsReuse()
+        {
+            var options = new TemplateOptions { Encoder = System.Text.Encodings.Web.UrlEncoder.Default };
+            using var template = new HeddleTemplate("@(this)", new CompileContext(options, typeof(string)));
+            options.Encoder = null;
+            Assert.True(template.Recompile(typeof(string)).Success);
+            Assert.Equal("%3Cx%3E", template.Generate("<x>"));
+        }
+
+        [Fact]
+        public void TypeOnlyRecompilePreservesOriginalSourceAndOptions()
+        {
+            var options = new TemplateOptions { OutputProfile = OutputProfile.Text,
+                RenderBudget = new RenderBudget { MaxOutputChars = 3 } };
+            using var template = new HeddleTemplate("@* comment *@\n@(this)", new CompileContext(options, typeof(string)));
+            Assert.Equal("<x>", template.Generate("<x>"));
+            options.RenderBudget.MaxOutputChars = 100;
+            options.OutputProfile = OutputProfile.Html;
+            Assert.True(template.Recompile(typeof(string)).Success);
+            Assert.Equal("<x>", template.Generate("<x>"));
+            Assert.Throws<TemplateRenderBudgetException>(() => template.Generate("four"));
+        }
 
         /// <summary>
         /// A wrong-typed model throws the mismatch exception in every configuration, naming both the type the

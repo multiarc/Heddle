@@ -94,26 +94,68 @@ namespace Heddle.Runtime.Expressions
     /// </summary>
     internal sealed class RegionFillScope
     {
+        private readonly DefinitionItem _component;
         private readonly Dictionary<string, DefinitionItem> _fills;
+        private readonly Dictionary<string, DefinitionItem> _bindings;
+        private readonly bool _insideFill;
 
-        internal RegionFillScope(Dictionary<string, DefinitionItem> fills)
+        internal RegionFillScope(DefinitionItem component, Dictionary<string, DefinitionItem> fills)
         {
+            _component = component;
             _fills = fills;
+            _bindings = fills;
         }
 
-        internal bool TryGet(string name, out DefinitionItem fill) => _fills.TryGetValue(name, out fill);
-
-        /// <summary>The self-reference variant: while compiling region <c>name</c>'s own (fill) body,
-        /// the name resolves to <paramref name="target"/> (its base default) so a self-call terminates; a null
-        /// target removes the entry (the base chain is exhausted — resolution falls back to the parse context).</summary>
-        internal RegionFillScope WithRebind(string name, DefinitionItem target)
+        private RegionFillScope(RegionFillScope parent, Dictionary<string, DefinitionItem> bindings, bool insideFill)
         {
-            var copy = new Dictionary<string, DefinitionItem>(_fills, StringComparer.Ordinal);
-            if (target == null)
-                copy.Remove(name);
+            _component = parent._component;
+            _fills = parent._fills;
+            _bindings = bindings;
+            _insideFill = insideFill;
+        }
+
+        // The compiler and source navigation must apply the same precedence at each call.
+        internal static DefinitionItem Resolve(RegionFillScope scope, ParseContext lexical, string name)
+        {
+            if (scope != null && scope._bindings.TryGetValue(name, out var bound))
+                return bound;
+            return lexical.GetDefenition(name) ?? scope?.UnfilledSibling(name);
+        }
+
+        // Completion considers the same candidates and precedence as a real call.
+        internal static IEnumerable<DefinitionItem> VisibleDefinitions(RegionFillScope scope, ParseContext lexical)
+        {
+            var names = new HashSet<string>(lexical.DefinitionsBlock.Names(), StringComparer.Ordinal);
+            if (scope != null)
+                foreach (var region in scope._component.Regions)
+                    if (region.IsPublic)
+                        names.Add(region.Name);
+            foreach (var name in names)
+                if (Resolve(scope, lexical, name) is { } definition)
+                    yield return definition;
+        }
+
+        internal bool IsFill(DefinitionItem region) =>
+            _fills.TryGetValue(region.Name, out var fill) && ReferenceEquals(region, fill);
+
+        // Consulted after lexical lookup. An exhausted self-binding must never be
+        // reinstated as an unfilled sibling, even through a second fill's body.
+        private DefinitionItem UnfilledSibling(string name) =>
+            _insideFill && !_fills.ContainsKey(name) ? RegionFillResolver.PublicSibling(_component, name) : null;
+
+        internal RegionFillScope ForRegionBody(DefinitionItem region)
+        {
+            // A default body has its own lexical scope. Only an actual fill needs
+            // access to public siblings missing from the caller's lexical scope.
+            if (!_bindings.TryGetValue(region.Name, out var bound) || !ReferenceEquals(bound, region))
+                return _insideFill ? new RegionFillScope(this, _bindings, false) : this;
+
+            var copy = new Dictionary<string, DefinitionItem>(_bindings, StringComparer.Ordinal);
+            if (region.BaseDefinition == null)
+                copy.Remove(region.Name);
             else
-                copy[name] = target;
-            return new RegionFillScope(copy);
+                copy[region.Name] = region.BaseDefinition;
+            return new RegionFillScope(this, copy, IsFill(region));
         }
     }
 }

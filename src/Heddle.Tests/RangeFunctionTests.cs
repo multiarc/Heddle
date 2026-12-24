@@ -32,6 +32,35 @@ namespace Heddle.Tests
             return t.CompileResult;
         }
 
+        [Fact]
+        public void StepBeyondIntMaxValueEndsTheLoopOnBothPaths()
+        {
+            HeddleTemplate.Configure(typeof(RangeFunctionTests).Assembly);
+            const string loop = "@for(range(2147483646,2147483647,2)){{@out()}}";
+            var options = new TemplateOptions
+            {
+                RenderBudget = new RenderBudget { MaxOutputChars = 32, MaxRenderTime = TimeSpan.FromSeconds(1) }
+            };
+            const string frame = "@% <box>{{@out()}} :: object %@\n";
+            using var template = new HeddleTemplate(frame + loop + "|@box(this){{" + loop + "}}",
+                new CompileContext(options, typeof(object)));
+            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+            Assert.Equal("2147483646|2147483646", template.Generate(null).Trim());
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(-1)]
+        public void NonAdvancingHostRangeCannotLoopForever(int step)
+        {
+            HeddleTemplate.Configure(typeof(RangeFunctionTests).Assembly);
+            var options = new TemplateOptions { RenderBudget = new RenderBudget { MaxOutputChars = 8 } };
+            using var template = new HeddleTemplate("@for(this){{x}}",
+                new CompileContext(options, typeof(Heddle.Models.Range)));
+            Assert.True(template.CompileResult.Success, template.CompileResult.ToString());
+            Assert.Throws<TemplateProcessingException>(() => template.Generate(new Heddle.Models.Range(0, 3, step)));
+        }
+
         [Fact] // R01
         public void R01_LiteralZeroStepIsPositionedHed4001()
         {

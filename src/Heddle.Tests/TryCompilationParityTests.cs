@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
@@ -20,6 +21,36 @@ namespace Heddle.Tests
     /// </summary>
     public class TryCompilationParityTests
     {
+        [Fact]
+        public void CachedBindingFinalizesPartialsAgainOnFileAndInlineCompiles()
+        {
+            HeddleTemplate.Configure(typeof(TryCompilationParityTests).GetTypeInfo().Assembly);
+            const string name = "trycompile-parity-parent.heddle";
+            var resolver = new TemplateResolver(Path.Combine("TestTemplate", "anchor"));
+            var options = FileOptions("trycompile-parity-parent");
+            using var original = resolver.GetTemplate(name, "", out _, new CompileContext(options));
+            var binding = original.Context;
+            original.Dispose();
+            using var file = resolver.Create(name, binding);
+            Assert.Equal("A[CHILD]B", file.Generate(null));
+            Assert.Same(file, resolver.GetTemplate(name, "", out _, new CompileContext(options)));
+            using var inline = new HeddleTemplate("@partial(){{trycompile-parity-missing}}", binding);
+            Assert.False(inline.CompileResult.Success);
+            Assert.Contains(inline.CompileResult.ErrorList, e => e.Error?.Contains("File not found") == true);
+        }
+
+        [Fact]
+        public void FailedImportDoesNotPoisonAReplacementWithTheSameContext()
+        {
+            using var template = new HeddleTemplate("working");
+            var context = new CompileContext(FileOptions("inline"));
+            Assert.False(template.Recompile("@<<{{trycompile-parity-absent.heddle}}", context).Success);
+            Assert.Equal("working", template.Generate(null));
+            var retry = template.Recompile("corrected", context);
+            Assert.True(retry.Success, retry.ToString());
+            Assert.Equal("corrected", template.Generate(null));
+        }
+
         public class TypedModel { public string Name { get; set; } }
 
         private static TemplateOptions FileOptions(string templateName)

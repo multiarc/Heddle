@@ -113,8 +113,10 @@ namespace Heddle.Build.Tests
         /// outright, and forcing it to run wrote nothing because the host's stamp covered the importer's
         /// content and not the import's. The closing leg pins the other side of the contract, that
         /// declaring the library costs no churn on a rebuild that changed nothing.</summary>
-        [Fact]
-        public void EditedImportOutsideTheItemSetRecompiles()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void EditedImportOutsideTheItemSetRecompiles(bool loseImportList)
         {
             using (var fixture = new MsBuildFixture())
             {
@@ -128,15 +130,22 @@ namespace Heddle.Build.Tests
                 fixture.Build(project).AssertSuccess("baseline build");
                 string before = MsBuildFixture.Sha256File(MsBuildFixture.Artifact(fixture.Root));
                 string stampBefore = File.ReadAllText(MsBuildFixture.Stamp(fixture.Root));
+                byte[] embeddedBefore = EmbeddedArtifact(fixture.Root);
                 Assert.Contains("lib.heddle", File.ReadAllText(MsBuildFixture.DiskImports(fixture.Root)));
+                if (loseImportList)
+                    File.Delete(MsBuildFixture.DiskImports(fixture.Root));
 
                 System.Threading.Thread.Sleep(1100);
                 fixture.Write("shared/lib.heddle", "@%\n<libline>\n{{version two}}\n%@\n");
                 var rebuild = fixture.Build(project);
                 rebuild.AssertSuccess("rebuild after editing the import");
                 Assert.DoesNotContain("Skipping target \"_HeddleCompile\"", rebuild.Output);
+                Assert.Contains("lib.heddle", File.ReadAllText(MsBuildFixture.DiskImports(fixture.Root)));
                 Assert.True(before != MsBuildFixture.Sha256File(MsBuildFixture.Artifact(fixture.Root)),
                     "editing a library reached only through the import disk fallback left the artifact byte-identical.");
+                byte[] embeddedAfter = EmbeddedArtifact(fixture.Root);
+                Assert.NotEqual(embeddedBefore, embeddedAfter);
+                Assert.Equal(File.ReadAllBytes(MsBuildFixture.Artifact(fixture.Root)), embeddedAfter);
                 Assert.True(stampBefore != File.ReadAllText(MsBuildFixture.Stamp(fixture.Root)),
                     "editing the import left the host's stamp identical, so the host wrote nothing.");
 
@@ -147,6 +156,17 @@ namespace Heddle.Build.Tests
                 Assert.Contains("Skipping target \"_HeddleCompile\" because all output files are up-to-date",
                     unchanged.Output);
             }
+        }
+
+        private static byte[] EmbeddedArtifact(string root)
+        {
+            string path = MsBuildFixture.BuiltAssembly(Path.Combine(root, "app"), "app");
+            var assembly = System.Reflection.Assembly.Load(File.ReadAllBytes(path));
+            using var stream = assembly.GetManifestResourceStream("Heddle.CompiledForm");
+            Assert.NotNull(stream);
+            using var bytes = new MemoryStream();
+            stream.CopyTo(bytes);
+            return bytes.ToArray();
         }
 
         /// <summary>The template root decides every key the artifact records, and so every generated

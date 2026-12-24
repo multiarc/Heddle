@@ -203,14 +203,14 @@ namespace Heddle.Precompiled.CompiledForm
 
     internal sealed class FormDefLink
     {
-        internal FormDefLink(string definitionKey, int callerDocument, bool slotMode)
+        internal FormDefLink(ParseContext definitionKey, int callerDocument, bool slotMode)
         {
             DefinitionKey = definitionKey;
             CallerDocument = callerDocument;
             SlotMode = slotMode;
         }
 
-        internal string DefinitionKey { get; }
+        internal ParseContext DefinitionKey { get; }
 
         internal int CallerDocument { get; }
 
@@ -229,7 +229,7 @@ namespace Heddle.Precompiled.CompiledForm
 
         internal string ParameterTemplate { get; }
 
-        internal List<string> VisibleDefKeys = new List<string>();
+        internal DefinitionBlock VisibleDefinitions;
 
         internal int ExtensionRef = -1;
 
@@ -271,7 +271,7 @@ namespace Heddle.Precompiled.CompiledForm
 
     internal sealed class FormParseFacts
     {
-        internal FormParseFacts(int offset, bool inDefinitionContext, List<string> visibleDefinitions)
+        internal FormParseFacts(int offset, bool inDefinitionContext, DefinitionBlock visibleDefinitions)
         {
             Offset = offset;
             InDefinitionContext = inDefinitionContext;
@@ -282,7 +282,7 @@ namespace Heddle.Precompiled.CompiledForm
 
         internal bool InDefinitionContext { get; }
 
-        internal List<string> VisibleDefinitions { get; }
+        internal DefinitionBlock VisibleDefinitions { get; }
     }
 
     internal sealed class FormDocument
@@ -461,7 +461,7 @@ namespace Heddle.Precompiled.CompiledForm
 
     internal sealed class FormDefinition
     {
-        internal FormDefinition(string key, string name, string baseName, string spelling, Type resolvedType,
+        internal FormDefinition(ParseContext key, string name, string baseName, string spelling, Type resolvedType,
             BlockPosition position, string parameterTemplate)
         {
             Key = key;
@@ -473,7 +473,7 @@ namespace Heddle.Precompiled.CompiledForm
             ParameterTemplate = parameterTemplate;
         }
 
-        internal string Key { get; }
+        internal ParseContext Key { get; }
 
         internal string Name { get; }
 
@@ -511,8 +511,9 @@ namespace Heddle.Precompiled.CompiledForm
             new Dictionary<CallNode, FormFunctionChoice>();
         private readonly Dictionary<RuntimeDocument, int> _documentsByInstance =
             new Dictionary<RuntimeDocument, int>();
-        private readonly Dictionary<string, FormDefinition> _definitions =
-            new Dictionary<string, FormDefinition>(StringComparer.Ordinal);
+        private readonly HashSet<string> _recordedNames = new HashSet<string>(StringComparer.Ordinal);
+        private readonly Dictionary<ParseContext, FormDefinition> _definitions =
+            new Dictionary<ParseContext, FormDefinition>();
         private readonly Stack<OutputItem> _itemStack = new Stack<OutputItem>();
         private readonly Dictionary<OutputItem, List<string>> _deferredCalls =
             new Dictionary<OutputItem, List<string>>();
@@ -532,8 +533,10 @@ namespace Heddle.Precompiled.CompiledForm
         private int _depth;
         private int _rootDocument = -1;
 
-        internal static string DefinitionKey(DefinitionItem definition) =>
-            definition.Name + "@" + definition.Position;
+        // A body identity is stable across isolated call sites. It stays in the
+        // recorder only, and the artifact continues to store ordinal references.
+        internal static ParseContext DefinitionKey(DefinitionItem definition) =>
+            definition.BodyOrigin;
 
         internal int DocCount => _documents.Count;
 
@@ -570,8 +573,7 @@ namespace Heddle.Precompiled.CompiledForm
             {
                 form = new FormItem(item.Position, item.ParameterTemplate);
                 form.Import = import;
-                foreach (var key in context.DefinitionsBlock.Names())
-                    form.VisibleDefKeys.Add(key);
+                form.VisibleDefinitions = context.DefinitionsBlock;
                 _items.Add(item, form);
             }
 
@@ -869,7 +871,7 @@ namespace Heddle.Precompiled.CompiledForm
         internal FormDocument BeginDocument(ParseContext parseContext, string rawText, string shapedText,
             List<DocumentElement> elements)
         {
-            var definitions = parseContext.DefinitionsBlock.Names();
+            var definitions = parseContext.DefinitionsBlock;
             var facts = new FormParseFacts(parseContext.Offset, parseContext.InDefintionContext, definitions);
             var recorded = new List<FormElement>(elements.Count);
             var emitted = new HashSet<FormItem>();
@@ -1077,7 +1079,7 @@ namespace Heddle.Precompiled.CompiledForm
         internal int AppendSynthesizedDocument(ParseContext parseContext)
         {
             var facts = new FormParseFacts(parseContext.Offset, parseContext.InDefintionContext,
-                parseContext.DefinitionsBlock.Names());
+                parseContext.DefinitionsBlock);
             var document = new FormDocument(string.Empty, string.Empty, facts, new List<FormElement>());
             _documents.Add(document);
             return _documents.Count - 1;
@@ -1113,6 +1115,7 @@ namespace Heddle.Precompiled.CompiledForm
             var key = DefinitionKey(definition);
             if (_definitions.ContainsKey(key))
                 return;
+            _recordedNames.Add(definition.Name);
             _definitions.Add(key, new FormDefinition(key, definition.Name,
                 definition.BaseDefinition?.Name, definition.ModelType, acceptType, definition.Position,
                 definition.ParameterTemplate));
@@ -1139,7 +1142,7 @@ namespace Heddle.Precompiled.CompiledForm
             form.RegionNames = regionNames;
         }
 
-        internal void SetDefLink(OutputItem item, string definitionKey, int callerDocument, bool slotMode)
+        internal void SetDefLink(OutputItem item, ParseContext definitionKey, int callerDocument, bool slotMode)
         {
             FormItem form;
             if (_items.TryGetValue(item, out form))
@@ -1695,60 +1698,43 @@ namespace Heddle.Precompiled.CompiledForm
                 Offset = facts.Offset,
                 InDefinitionContext = facts.InDefinitionContext
             };
-            var names = new List<string>(facts.VisibleDefinitions);
+            // The same name can occur in two local bodies, or on both sides
+            // of an override. Resolve it in the declaring snapshot, then use
+            // the very same identity that the call's definition link records.
+            var visited = new HashSet<DefinitionBlock>();
+            var included = new HashSet<ParseContext>();
+            AddVisible(facts.VisibleDefinitions);
             foreach (var element in document.Elements)
-            {
                 foreach (var templateItem in element.Items)
-                {
-                    FormItem formItem;
-                    if (_byTemplate.TryGetValue(templateItem, out formItem) && formItem != null)
-                        CollectItemKeys(formItem, names);
-                }
-            }
-
-            foreach (var name in names)
-            {
-                int definitionRef;
-                if (!TryDefinitionRefByName(name, out definitionRef))
-                    continue;
-                converted.VisibleDefinitionRefs.Add(definitionRef);
-            }
-
+                    if (_byTemplate.TryGetValue(templateItem, out var item) && item != null)
+                        AddItem(item);
             return converted;
-        }
 
-        private static void CollectItemKeys(FormItem item, List<string> names)
-        {
-            foreach (var key in item.VisibleDefKeys)
-                if (!names.Contains(key))
-                    names.Add(key);
-            var chain = item.Payload as FormChainData;
-            if (chain == null)
-                return;
-            foreach (var nested in chain.Items)
-                CollectItemKeys(nested, names);
-        }
+            void AddItem(FormItem item)
+            {
+                AddVisible(item.VisibleDefinitions);
+                if (item.Payload is FormChainData chain)
+                    foreach (var nested in chain.Items)
+                        AddItem(nested);
+            }
 
-        /// <summary>Resolves a visible definition name to its recorded index. A name that was visible
-        /// but never called has no recorded body and resolves to false: it needs no artifact entry —
-        /// nothing references it — while its name stays available through the document's parse facts.
-        /// Recording it would compile dead code into the artifact (and surface dead-code errors as build
-        /// errors). A called definition is always recorded by the definition path in
-        /// <c>HeddleCompiler.CreateExtension</c>, so a false here never hides a live call site.</summary>
-        private bool TryDefinitionRefByName(string name, out int index)
-        {
-            foreach (var definition in _definitions.Values)
-                if (definition.Name == name)
+            void AddVisible(DefinitionBlock block)
+            {
+                if (block == null || !visited.Add(block) || _definitions.Count == 0)
+                    return;
+                foreach (var name in block.Names())
                 {
-                    index = DefinitionIndex(definition.Key);
-                    return true;
+                    if (!_recordedNames.Contains(name) || !block.TryGet(name, out var definition))
+                        continue;
+                    var key = DefinitionKey(definition);
+                    // Uncalled definitions have no artifact entry.
+                    if (_definitions.ContainsKey(key) && included.Add(key))
+                        converted.VisibleDefinitionRefs.Add(DefinitionIndex(key));
                 }
-
-            index = -1;
-            return false;
+            }
         }
 
-        private int DefinitionIndex(string key)
+        private int DefinitionIndex(ParseContext key)
         {
             int index = 0;
             foreach (var definition in _definitions.Values)

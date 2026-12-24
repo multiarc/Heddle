@@ -38,21 +38,20 @@ Add the build package (MSBuild targets driving the out‑of‑process `heddle co
 ## Templates and metadata
 
 By default every `**/*.heddle` file in the project (excluding `bin`/`obj`) is picked up as a
-template. Opt individual files out, or add extra ones, with the `HeddleTemplate` item. Five item
-metadata are read:
+template. The package adds these items before the project applies `Update` and `Remove`.
+To select files explicitly, set `EnableDefaultHeddleTemplates` to `false` and use
+`HeddleTemplate Include="…"`. The build reads five metadata fields.
 
 | Metadata | Effect |
 | --- | --- |
 | `Key` | The item's explicit **registration key**, replacing the path‑derived one. It sets both the lookup key **and** the generated class name (via `SanitizeName`), and it is the remedy for a template outside `HeddleTemplateRoot` — an explicit key suppresses `HED7018`, because the flattened key is then what you asked for. It normalizes through the shared key rule and takes part in `HED7002`/`HED7003`. A value the normalizer refuses is `HED7004`. |
 | `Name` | An **additional** name the template answers to — *not* a rename. The template keeps its key (path‑derived, or `Key`) **and** answers to the name, so both spellings resolve and nothing that resolved before stops resolving. It works at **both tiers**: the `@<<` import map at build time, and the precompiled registry at run time (the manifest row carries it, so `TryGet`/`TryResolve` find the same template by either spelling). It does not touch the key, the generated class name, the `#line` file or `HED7018`, and it takes no part in `HED7002`/`HED7003`, which are about keys. Where a spelling names one template's key and another's name, **the key wins** — a name is an addition and never displaces an existing spelling. Setting `Key` *and* `Name` is two names for one template, not a conflict. Importing a named template by its key resolves and warns (`HED7028`); a name the normalizer refuses, or one another template in the same build already answers to, is `HED7004` against the name — the key is unaffected. Across assemblies the same collision is `HED7104` at registration. |
 | `ModelType` | The template's **model type**, declared from the project file instead of an in‑file `@model` directive. A template with neither is untyped; the metadata gives it the same typed emission the directive gives — the typed `Generate(...)` entry‑point signature, native member paths, `this` — without a directive in the template text. The spelling resolves exactly as the directive's does (the template's `@using` imports apply, and an unresolvable spelling reports `HED7007`). The directive wins nothing — **agreement is required**: when both are present they must name the same resolved type, and a disagreement is the `HED7032` build error. Equal spellings, or two spellings resolving to the same type, are fine. |
-| `Precompile` | `false` opts the file out of pre‑compilation: no entry point, no manifest entry — but it **stays available to `@<<` imports**, which `Remove` cannot do. Absent or any other value means "precompile". This pairs naturally with `Name`: an import‑only partial under a friendly name. Its `Key`/`Name` are validated and its own imports advised like any other item's, even though it emits nothing; note that with no manifest row, an opted‑out template's `Name` is a **build‑time** import spelling only — there is no registry entry for the runtime to answer with. |
+| `Precompile` | `false` keeps the item available to `@<<` imports. The artifact retains an import-only row with the raw text. The key and optional `Name` let an importer resolve the text both at build time and when the runtime replays that import from the artifact. The file gets no generated entry point or callable runtime registry entry. The default is to precompile. |
 | `OutputProfile` | A per‑file override of `HeddleOutputProfile` for this item only. |
 
 ```xml
 <ItemGroup>
-  <!-- disable the default glob and be explicit -->
-  <HeddleTemplate Include="Templates/**/*.heddle" />
   <!-- an import-only file: no entry point, but every @<< that imports it still resolves -->
   <HeddleTemplate Update="Templates/_layout.heddle" Precompile="false" />
   <!-- drop a file from the item set entirely (an @<< importer then reads it from disk, as the engine does) -->
@@ -65,9 +64,6 @@ metadata are read:
   <!-- type the model from the project file: no @model directive needed in the template text -->
   <HeddleTemplate Update="Templates/invoice.heddle" ModelType="My.App.InvoiceModel" />
 </ItemGroup>
-<PropertyGroup>
-  <EnableDefaultHeddleTemplates>false</EnableDefaultHeddleTemplates>
-</PropertyGroup>
 ```
 
 A template whose path is **not** under `HeddleTemplateRoot` and that carries no explicit `Key`
@@ -282,7 +278,12 @@ and every input is declared — nothing the artifact's bytes depend on is read w
   disk under `HeddleTemplateRoot` and compiled into the importing template. No item names it, so the
   host records what it actually read in `obj/…/heddle/disk-imports.txt`; the targets read that list
   back as compile inputs, and the host's own stamp covers those files' content. Editing such a library
-  recompiles; deleting it is the ordinary unreadable-import error (`HED4009`) at the `@<<` directive.
+  recompiles. Deleting it raises the unreadable-import error (`HED4009`) at the `@<<` directive.
+  The list itself is a required output, even when empty. Losing it forces a fresh compile.
+
+Before changing the outputs the host removes `stamp.txt`. It stages each file beside its destination
+and publishes the stamp last. If a write fails, the next build regenerates the outputs even if
+the template edits have been reverted.
 
 A disk-served library is hashed from the text the compile was **handed**, never re-read once the
 compile has finished: a library saved while the build was running would otherwise be certified as
@@ -409,11 +410,13 @@ The hosted arms' candidate locations (`views/{controller}/{view}` and its `parti
 siblings) are root‑relative and `/`‑separated, joined to the resolver's root with
 `Path.Combine`, so the disk tier of the ladder works on every platform.
 
-On a hit the per‑request validation gauntlet runs against the arm's *real* effective options —
-including the hosted arms' `ExpressionMode.FullCSharp`, so a manifest built under `Native` is
-refused by the fingerprint check with no special‑casing anywhere. All pass → a `HeddleTemplate`
-in precompiled‑adapter mode (zero parse, zero compile). A registry **miss** is never a failure —
-the dynamic path proceeds untouched.
+The resolver validates a registry hit against the effective options for that request.
+A hosted view uses `ExpressionMode.FullCSharp` and keeps the supplied model binding. A partial supplied with a parent
+`CompileContext` inherits its expression mode and effective output profile. For example,
+a `Native` parent can use a matching `Native` partial. A partial without a parent and
+a standalone hosted `Search` use `FullCSharp`. Direct file lookups use the supplied
+options or the engine default of `Native`. With a matching entry the resolver returns a
+precompiled template. If the registry has no entry, it continues with the cache and disk.
 
 ## The validation gauntlet and mismatch policy
 
@@ -423,9 +426,11 @@ Before trusting a precompiled entry the resolver checks it is compatible with th
   compiled under `Text` is not a valid answer for an `Html` request.
 - **Model type** — only for an entry whose model type is *ambient*
   (`PrecompiledTemplateInfo.ModelTypeIsAmbient`), meaning the template declares no `@model` and the build
-  chose the type: the `ModelType` item metadatum, else `object`. The engine types such a template from the
-  requesting `CompileContext` instead, so the two answers have to be the same type or the entry is not an
-  answer to this request. A template that declares `@model` is typed by its directive on both tiers and
+  chose the type from `ModelType` metadata or used `dynamic` when no type was supplied.
+  The resolver distinguishes `ExType.Dynamic` from static `System.Object`. To request an untyped
+  dynamic entry, pass a context with `ExType.Dynamic`. A context-free lookup starts with static
+  `object`, so a dynamic row triggers fallback or a strict mismatch. The type-only registry
+  APIs and generated wrappers use `typeof(object)` for a dynamic model. A template that declares `@model` is typed by its directive on both tiers and
   this step does not look at the request at all — the *value* is still checked at render, where a model the
   entry's `ModelType` cannot hold raises the dynamic tier's own `TemplateProcessingException`.
 - **Extension bindings** — the `[ExtensionName]` extensions the template bound at build vs.
@@ -607,8 +612,9 @@ which can make an ambiguous set unambiguous, or an inapplicable set applicable �
 gate instead: the gauntlet's function check sees the divergence and the template renders
 through the dynamic tier, where the host's registrations are live. The one case the gate cannot
 rescue is a build **error**, since it fails before any tier is chosen; the escape hatch there is
-`Precompile="false"` on the item, which skips key derivation and emit entirely while keeping the
-template in the `@<<` import map.
+`Precompile="false"` on the item. The build still validates its key and name and embeds the raw text
+in an import-only row for `@<<`. It omits the generated entry point and runtime registration.
+An importer still compiles any text that it uses from this item.
 
 ### Functions the build cannot see
 
@@ -895,7 +901,7 @@ their `.heddle` position; file/key/option‑level conditions report without a so
 | `HED7001` | A `.heddle` source could not be read. |
 | `HED7002` | Two templates normalize to the same key. |
 | `HED7003` | Two keys differ only by case (warning). |
-| `HED7004` | Unusable explicit key metadata on an item: a `Key` or `Name` value the key normalizer refuses, or a `Key` and a `Name` that name two different keys. |
+| `HED7004` | The normalizer rejected a `Key` or `Name`, or another item already owns the requested `Name` as a key or alias. A distinct, unused `Name` is valid alongside `Key`. |
 | `HED7005` | **Reserved; the build does not raise it.** Unpaired surrogate in static text. |
 | `HED7006` | **Reserved; the build does not raise it.** A named extension resolves to no `[ExtensionName]` type in any reference; the engine's own `HED0002` reports it. |
 | `HED7007` | The `@model` or `ModelType` spelling does not resolve to a type (error). |
@@ -910,7 +916,7 @@ their `.heddle` position; file/key/option‑level conditions report without a so
 | `HED7017` | **Reserved; the build does not raise it.** A malformed `[Prop]` declaration; the engine's own declaration diagnostics report it. |
 | `HED7018` | A template is outside `HeddleTemplateRoot` and has no explicit `Key`, so its directory is dropped and it registers under a flattened filename key (warning). Only `Key` suppresses it: a `Name` is additive and leaves the flattened key in place, so the warning is still about something real. |
 | `HED7019` | **Reserved; the build does not raise it.** The `Heddle` engine assembly is not among the references; the version lock (`HED7035`) covers the pairing. |
-| `HED7020` | The build host faulted (error). Compiling one template: a host defect, not a template error — that template emits nothing, the rest of the pass and the artifact are unaffected. Writing the outputs after every template compiled: nothing is written and the build fails (exit 1). |
+| `HED7020` | The build host faulted (error). A host defect while compiling one template prevents emission for that template. A failure writing the outputs fails the build (exit 1). A partially published output set has no valid stamp and is rebuilt on retry. |
 | `HED7021` | An `[assembly: ExportFunctions(...)]` container is not a public static class. The runtime throws when the host assembly is registered, so the build errors rather than skipping the container silently. |
 | `HED7022` | **Reserved; the build does not raise it.** An `@profile()` value is neither `text` nor `html`; the engine's own `HED2001` reports it. |
 | `HED7023` | **Reserved; the build does not raise it.** An ambiguous type name; the engine's own error is forwarded under `HED7012`. |
@@ -922,7 +928,7 @@ their `.heddle` position; file/key/option‑level conditions report without a so
 | `HED7032` | A template carries **both** an in‑file `@model` directive and `ModelType` item metadata, and the two spellings resolve to **different types**. The runtime reads only the directive, so the build refuses to pick one rather than typing the same template differently on the two tiers. Equal spellings, or different spellings resolving to the same type, agree and raise nothing. Reported at the file's start — item metadata has no in‑file position. |
 | `HED7033` | A bound extension declares `[PrecompileUnsupported]` — its author's own statement that load‑time execution cannot reproduce its compile‑time behaviour (warning). The declared reason is quoted **verbatim**. Cost is **one call site**: that call binds dynamically (it renders by compiling its own source text at first render) while the rest of the template stays precompiled. Read on both sides — the build reads the declaration off the bound type, the loader reads it off the live type — so an extension package that adds the declaration *after* your assembly was built still falls back rather than binding through a seam its author has disowned. |
 | `HED7034` | **Reserved; the build does not raise it.** Engine observation; the build compiles through the engine itself, so there is nothing to observe. |
-| `HED7035` | The `Heddle.Build` package's engine version differs from the `Heddle` package the project references (error, at the project file). The artifact is stamped with the engine that compiled it, so the two must be equal — reference the same version of both packages. An engine reference the version lock cannot read fails the same way rather than stamping the artifact with an unverified engine. |
+| `HED7035` | Reference matching versions of `Heddle.Build` and `Heddle`, including prerelease identifiers. The build compares resolved NuGet versions and checks the numeric engine assembly version for all references. An unreadable engine reference also raises this project error. |
 | `HED7036` | An implementation assembly the build must bind over — a project reference's output, a package's runtime image, a declared `HeddleModelAssembly`/`HeddleExtensionAssembly` item — could not be loaded (error, at the project file). The diagnostic names the path and the loader's message; templates naming its types cannot be compiled, so fix the reference or exclude the templates with `Precompile="false"`. |
 | `HED7037` | An unsupported MSBuild property (`HeddleObserveEngine`, `HeddleNodeFallback`, `HeddleEmitUtf8Pieces`) is set (warning). It is ignored — delete it from the project. `HeddleObserveIntermediatePath` and `HeddleObserveImplementationPath` are ignored silently. |
 | `HED7038` | The [intermediate model compile](#models-declared-in-the-project-being-built) failed (error). It follows the compiler's own `CS…` errors, which are the real cause: that pass compiles the project's own sources ahead of the project's compile, so the project's compile **was not reached**. Fix the errors above it; or set `Precompile="false"` on every template that binds such a model, in its own `@model` or through a library it imports with `@<<` (they render through the dynamic path and need no model at build time, so the pass does not run); or declare the model types in a referenced project. |

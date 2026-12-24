@@ -31,7 +31,22 @@ if (reachable.length > 0) {
   process.exit(1);
 }
 
-// The language server under server/ is .NET and not this check's business.
+// Each VSIX targets a different runtime. Verify its .NET payload on every runner
+// without having to execute a foreign architecture's server.
+const server = path.join(root, 'server');
+const depsFile = 'Heddle.LanguageServer.deps.json';
+const required = new Set(['Heddle.LanguageServer.dll', 'Heddle.LanguageServer.runtimeconfig.json', depsFile]);
+if (fs.existsSync(path.join(server, depsFile))) {
+  const deps = JSON.parse(fs.readFileSync(path.join(server, depsFile), 'utf8'));
+  for (const library of Object.values(deps.targets[deps.runtimeTarget.name])) {
+    for (const asset of Object.keys(library.runtime || {})) required.add(path.posix.basename(asset));
+  }
+}
+for (const file of required) {
+  const stat = fs.statSync(path.join(server, file), { throwIfNoEntry: false });
+  if (!stat?.isFile() || !stat.size) failures.push(`missing or empty server/${file}`);
+}
+
 const files = walk(root).filter((f) => !f.startsWith('server/'));
 const main = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).main.replace(/^\.\//, '');
 
@@ -117,4 +132,4 @@ if (failures.length > 0) {
   for (const f of failures) console.error(`VSIX check failed: ${f}`);
   process.exit(1);
 }
-console.log(`VSIX ok: ${main} loads and exports activate,deactivate; ${bundled.size} bundled packages, all with notices`);
+console.log(`VSIX ok: ${main} loads, ${bundled.size} bundled packages have notices, ${required.size} server files verified`);

@@ -45,6 +45,7 @@ namespace Heddle.Tool.Compile
         internal readonly List<ImportOnlyItem> ImportOnly = new List<ImportOnlyItem>();
         internal readonly List<string> References = new List<string>();
         internal string EngineReference;
+        internal string EnginePackageVersion;
         internal string BuildVersion;
         internal string ArtifactOut;
         internal string SourceOut;
@@ -80,6 +81,8 @@ namespace Heddle.Tool.Compile
 
         private static string[] ReadResponseFile(string path)
         {
+            if (string.IsNullOrWhiteSpace(path))
+                throw new ResponseFileException("A response file path is required after '@'.");
             string[] lines;
             try
             {
@@ -135,6 +138,9 @@ namespace Heddle.Tool.Compile
                     case "--engine-reference":
                         request.EngineReference = Take(tokens, ref i, flag);
                         break;
+                    case "--engine-package-version":
+                        request.EnginePackageVersion = Take(tokens, ref i, flag);
+                        break;
                     case "--build-version": request.BuildVersion = Take(tokens, ref i, flag); break;
                     case "--artifact-out": request.ArtifactOut = Take(tokens, ref i, flag); break;
                     case "--source-out": request.SourceOut = Take(tokens, ref i, flag); break;
@@ -152,7 +158,8 @@ namespace Heddle.Tool.Compile
 
         private static string Take(string[] tokens, ref int i, string flag)
         {
-            if (i + 1 >= tokens.Length)
+            if (i + 1 >= tokens.Length || string.IsNullOrWhiteSpace(tokens[i + 1]) ||
+                tokens[i + 1].StartsWith("--", StringComparison.Ordinal))
                 throw new ResponseFileException("Missing value for option '" + flag + "'.");
             return tokens[++i];
         }

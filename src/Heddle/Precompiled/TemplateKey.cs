@@ -15,7 +15,7 @@ namespace Heddle.Precompiled
     /// </summary>
     public static class TemplateKey
     {
-        /// <summary>The template file extension; referenced by MSBuild glob <c>**\*.heddle</c> in <c>Heddle.Build.targets</c>.</summary>
+        /// <summary>The template file extension; referenced by MSBuild glob <c>**\*.heddle</c> in <c>Heddle.Build.props</c>.</summary>
         public const string TemplateExtension = ".heddle";
 
         /// <summary>Whether a path or key carries the template extension. <b>Case-insensitive</b> — the policy both

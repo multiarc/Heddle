@@ -33,6 +33,8 @@ namespace Heddle.Data
 
         void IBudgetProbe.TickDeadline() => _probe?.TickDeadline();
 
+        IScopeRenderer IBudgetProbe.ForValue(IScopeRenderer sink) => _probe?.ForValue(sink) ?? sink;
+
         public void Render(string data)
         {
             if (!string.IsNullOrEmpty(data))

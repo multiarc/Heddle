@@ -8,7 +8,7 @@ namespace Heddle.Language
     internal sealed class RegionFillCandidate
     {
         internal RegionFillCandidate(string name, DefinitionItem item, string narrowingTypeName,
-            BlockPosition position, HeddleCompileError error, ParseContext origin)
+            BlockPosition position, HeddleCompileError error, ParseContext origin, int baseNameOffset = -1)
         {
             Name = name;
             Item = item;
@@ -16,6 +16,7 @@ namespace Heddle.Language
             Position = position;
             Error = error;
             Origin = origin;
+            BaseNameOffset = baseNameOffset;
         }
 
         /// <summary>The overridden region name (the shared <c>x</c> of <c>&lt;x:x&gt;</c>).</summary>
@@ -31,6 +32,9 @@ namespace Heddle.Language
 
         /// <summary>The override declaration's absolute span (HED5019 / narrowing-error anchoring).</summary>
         internal BlockPosition Position { get; }
+
+        /// <summary>Document offset of the second name in a fill header, for navigation to the default.</summary>
+        internal int BaseNameOffset { get; }
 
         /// <summary>The base-not-found error emitted at parse; retraction removes it from both CompileContext and Origin.</summary>
         internal HeddleCompileError Error { get; }

@@ -3,15 +3,11 @@
   <!-- The task assembly lives beside these files in the package (tasks/netstandard2.0/); in-repo
        consumers overriding HeddleBuildTasksPath point at the built Heddle.Build output instead. -->
   <PropertyGroup>
+    <_HeddleBuildVersion Condition="Exists('$(MSBuildThisFileDirectory)Heddle.Build.version')">$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)Heddle.Build.version').Trim())</_HeddleBuildVersion>
     <HeddleBuildTasksPath Condition="'$(HeddleBuildTasksPath)' == ''">$(MSBuildThisFileDirectory)../tasks/netstandard2.0/Heddle.Build.Tasks.dll</HeddleBuildTasksPath>
     <HeddleToolPath Condition="'$(HeddleToolPath)' == ''">$(MSBuildThisFileDirectory)../tools/net10.0/any/Heddle.Tool.dll</HeddleToolPath>
   </PropertyGroup>
   <UsingTask TaskName="HeddleCompile" AssemblyFile="$(HeddleBuildTasksPath)" />
-
-  <!-- The extension below is the XML twin of TemplateKey.TemplateExtension, which is normative. -->
-  <ItemGroup Condition="'$(EnableDefaultHeddleTemplates)' != 'false'">
-    <HeddleTemplate Include="**\*.heddle" Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder);bin\**;obj\**" />
-  </ItemGroup>
 
   <!-- Editors decide whether to build at all from declared inputs: Visual Studio's fast up-to-date
        check reads UpToDateCheckInput, dotnet watch reads Watch. Without these a template edit builds
@@ -177,6 +173,8 @@
         GeneratedNamespace="$(HeddleGeneratedNamespace)"
         ImplementationImages="@(_HeddleImplementationImage)"
         EngineReference="@(_HeddleEngineReference->'%(FullPath)')"
+        EnginePackageVersion="@(_HeddleEngineReference->'%(NuGetPackageVersion)')"
+        BuildVersion="$(_HeddleBuildVersion)"
         ToolAssembly="$(HeddleToolPath)"
         ResponseFilePath="$(_HeddleResponsePath)"
         ProbeJson="$(_HeddleProbePath)">
@@ -341,7 +339,7 @@
        The stubs pass writes none of these outputs. -->
   <Target Name="_HeddleCompile"
           Inputs="@(HeddleTemplate);@(_HeddleImplementationImage);$(MSBuildAllProjects);$(_HeddleOptionsPath);@(_HeddleModelDigestInput);@(_HeddleDiskImportInput)"
-          Outputs="$(_HeddleArtifactPath);$(_HeddleSourcePath);$(_HeddleStampPath)"
+          Outputs="$(_HeddleArtifactPath);$(_HeddleSourcePath);$(_HeddleDiskImportsPath);$(_HeddleStampPath)"
           BeforeTargets="CoreCompile"
           DependsOnTargets="_HeddlePaths;_HeddleItems;_HeddleOptions;_HeddleDiskImportInputs;_HeddleCollectImages;_HeddleEngineReference;_HeddleProbe;_HeddleIntermediateCompile"
           Condition="'$(DesignTimeBuild)' != 'true' and '$(BuildingProject)' == 'true' and '@(HeddleTemplate)' != ''">
@@ -361,6 +359,8 @@
         ConsumerAssemblyName="$(AssemblyName)"
         ImplementationImages="@(_HeddleImplementationImage)"
         EngineReference="@(_HeddleEngineReference->'%(FullPath)')"
+        EnginePackageVersion="@(_HeddleEngineReference->'%(NuGetPackageVersion)')"
+        BuildVersion="$(_HeddleBuildVersion)"
         ToolAssembly="$(HeddleToolPath)"
         ResponseFilePath="$(_HeddleResponsePath)"
         ArtifactPath="$(_HeddleArtifactPath)"

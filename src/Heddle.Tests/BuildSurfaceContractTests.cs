@@ -102,9 +102,9 @@ namespace Heddle.Tests
         [Fact]
         public void DefaultGlobMatchesTheSharedExtensionConst()
         {
-            var targetsXml = File.ReadAllText(FindRepoFile(
-                Path.Combine("src", "Heddle.Build", "build", "Heddle.Build.targets")));
-            Assert.Contains("**\\*" + TemplateKey.TemplateExtension, targetsXml, StringComparison.Ordinal);
+            var propsXml = File.ReadAllText(FindRepoFile(
+                Path.Combine("src", "Heddle.Build", "build", "Heddle.Build.props")));
+            Assert.Contains("**\\*" + TemplateKey.TemplateExtension, propsXml, StringComparison.Ordinal);
         }
 
         /// <summary>The invariant that makes the all-or-nothing hazard structurally impossible: the version the

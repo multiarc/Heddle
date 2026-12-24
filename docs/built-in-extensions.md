@@ -11,11 +11,10 @@ All names and attributes below were read directly from
 
 > **Inner‑`@` examples need `ExpressionMode.FullCSharp`.** Snippets on this page that embed C#
 > inside a directive (`@int(@model.Comments.Count)`, `@money(@9.99m)`, `@list(@model.…Where…)`,
-> `@guid(@System.Guid.NewGuid())`, `@for(@new Heddle.Models.Range…)`) require the inner‑`@` C# tier. That is
-> the resolver's default for file templates (`TemplateResolver` compiles Views/Partials with
-> `ExpressionMode.FullCSharp`), so the file‑authoring path just works; but `new TemplateOptions()`
-> defaults to `ExpressionMode.Native`, under which inner‑`@` is a compile error. Set
-> `ExpressionMode.FullCSharp` on the options if you compile these directly.
+> `@guid(@System.Guid.NewGuid())`, `@for(@new Heddle.Models.Range…)`) require the inner-`@` C# tier.
+> Hosted views and partials without a parent context use `FullCSharp`. A partial with a
+> parent inherits its expression mode. Direct compilation defaults to `Native`, so set
+> `ExpressionMode.FullCSharp` explicitly when compiling these examples directly.
 
 ## How to read these entries
 
@@ -625,8 +624,9 @@ template's output inline at run time, passing the current model and chained data
 @partial(){{ sidebar }}      @* compiles & renders the "sidebar" template by name *@
 ```
 
-The body (`sidebar`) names a separate template file the engine compiles and renders inline,
-passing the current model.
+The partial treats its current model as its own root. Inside a list, `@(::Title)`
+in the partial reads the item’s title. Props and slots from an enclosing definition
+are local to that definition. Pass any data the partial needs through its model.
 
 ---
 

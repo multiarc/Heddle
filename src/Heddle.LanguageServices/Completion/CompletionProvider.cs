@@ -4,6 +4,7 @@ using System.Linq;
 using System.Reflection;
 using Heddle.Data;
 using Heddle.Helpers;
+using Heddle.Language;
 using Heddle.Runtime;
 using Heddle.Runtime.Expressions;
 
@@ -17,20 +18,27 @@ namespace Heddle.LanguageServices.Completion
         private static readonly string[] Keywords = { "this", "true", "false", "null" };
 
         internal static CompletionResult GetCompletions(DocumentAnalysis analysis, int offset,
-            FunctionRegistry functions, Action<string> log = null)
+            FunctionRegistry functions, HeddleLanguageServiceOptions options, Func<string, string> readOpenText,
+            Action<string> log = null, RegionEdit? regionEdit = null)
         {
-            var context = ContextDetector.Detect(analysis, offset, out var passedProps);
-            var registry = functions ?? FunctionRegistry.Default;
+            var context = ContextDetector.Detect(analysis, offset);
+            var registry = options.ExpressionMode == ExpressionMode.MemberPathsOnly ? null : functions ?? FunctionRegistry.Default;
 
             switch (context.Kind)
             {
                 case CompletionContextKind.CallableNames:
-                    return new CompletionResult(CallableNames(analysis, registry));
+                    return new CompletionResult(CallableNames(Array.Empty<DefinitionItem>(), registry));
 
                 case CompletionContextKind.ExpressionPosition:
                 {
                     var items = new List<CompletionItem>();
-                    items.AddRange(Members(analysis.Scopes.GetModelTypesAt(offset), log));
+                    var props = PropsAt(analysis, offset, options, readOpenText);
+                    foreach (var prop in props)
+                        items.Add(new CompletionItem(prop.Name, CompletionItemKind.Property, prop.TypeName, prop.Name));
+                    items.AddRange(Members(analysis.Scopes.GetModelTypesAt(offset), log)
+                        .Where(item => !props.Any(p => p.Name == item.Label)));
+                    if (registry == null)
+                        return new CompletionResult(items);
                     items.AddRange(FunctionItems(registry));
                     foreach (var keyword in Keywords)
                         items.Add(new CompletionItem(keyword, CompletionItemKind.Keyword, null, keyword));
@@ -46,49 +54,30 @@ namespace Heddle.LanguageServices.Completion
 
                 case CompletionContextKind.MemberOfPrefix:
                 {
-                    var baseType = context.RootReference
-                        ? analysis.Scopes.RootType
-                        : FirstOrNull(analysis.Scopes.GetModelTypesAt(offset));
-                    var resolved = ResolvePrefix(baseType, context.Prefix);
-                    if (resolved == null || resolved.IsDynamic)
-                        return CompletionResult.Empty;
-                    return new CompletionResult(Members(new List<ExType> { resolved }, log));
-                }
-
-                case CompletionContextKind.NamedArgument:
-                {
-                    var definition = analysis.Definitions.FirstOrDefault(d => d.Name == context.CallName);
-                    if (definition == null)
-                        return CompletionResult.Empty;
-                    var items = new List<CompletionItem>();
-                    foreach (var prop in definition.Props)
-                    {
-                        if (passedProps.Contains(prop.Name))
-                            continue;
-                        var detail = prop.IsRequired
-                            ? $"{prop.TypeName} (required)"
-                            : $"{prop.TypeName} = {FormatDefault(prop.DefaultValue)}";
-                        items.Add(new CompletionItem(prop.Name, CompletionItemKind.Prop, detail, prop.Name + ": "));
-                    }
-
-                    return new CompletionResult(items);
+                    var resolved = ResolvePath(analysis, offset, context.Prefix, context.RootReference,
+                        context.CallOffset, options, readOpenText, functions);
+                    return new CompletionResult(Members(resolved, log));
                 }
 
                 case CompletionContextKind.RegionOverride:
                 {
-                    var callee = analysis.Definitions.FirstOrDefault(d => d.Name == context.CallName);
-                    if (callee == null)
+                    // A later full override can change visibility without changing the callee's name.
+                    if (!analysis.References.TryGetValue(context.CallOffset, out var callee) || callee.Regions == null)
                         return CompletionResult.Empty;
+                    if (regionEdit is not { } edit) return CompletionResult.Empty;
                     var regionItems = new List<CompletionItem>();
                     foreach (var region in callee.Regions)
                     {
-                        if (!region.IsPublic)
+                        // A visible lexical base would turn <name:name> into an
+                        // ordinary override, so it cannot be offered as a fill.
+                        if (!region.IsPublic || analysis.VisibleRegionBases?.Contains(region.Name) == true)
                             continue;
                         var detail = string.IsNullOrEmpty(region.TypeName) || region.TypeName == "object"
                             ? "region"
                             : $"region :: {region.TypeName}";
                         regionItems.Add(new CompletionItem(region.Name, CompletionItemKind.Definition, detail,
-                            region.Name + ":" + region.Name));
+                            edit.BaseStart.HasValue ? region.Name : region.Name + ":" + region.Name)
+                            { RegionEdit = edit, Replacement = new CompletionRange(edit.Start, edit.Length) });
                     }
 
                     return new CompletionResult(regionItems);
@@ -99,23 +88,74 @@ namespace Heddle.LanguageServices.Completion
             }
         }
 
-        private static IReadOnlyList<CompletionItem> CallableNames(DocumentAnalysis analysis, FunctionRegistry registry)
+        // Bind a temporary call or argument in the current import composition. The
+        // parser identifies its owner, including a local definition or a nested chain.
+        // Fall through to normal model completion if the marker is not a definition prop.
+        internal static CompletionResult CompleteCall(DocumentAnalysis analysis, int offset,
+            HeddleLanguageServiceOptions options, Func<string, string> readOpenText, FunctionRegistry functions,
+            out Cursor cursor)
+        {
+            var text = CompletionText.Repair(analysis.Text, offset, true, out cursor);
+            var (start, _, callable, hasColon, _) = cursor;
+            if (text == null || (!callable && options.ExpressionMode == ExpressionMode.MemberPathsOnly))
+                return null;
+            CompletionResult result = null;
+            DocumentAnalyzer.Rebind(analysis, text, options, readOpenText, out _, observeCall: (item, definition, visible) =>
+            {
+                if (callable)
+                {
+                    if (item.Position.StartIndex == start && item.ExtensionName == CompletionText.Placeholder)
+                        result = new CompletionResult(CallableNames(visible,
+                            options.ExpressionMode == ExpressionMode.MemberPathsOnly ? null : functions ?? FunctionRegistry.Default));
+                    return;
+                }
+                var arguments = item.CallParameter.PropArguments;
+                if (definition == null || arguments == null ||
+                    !arguments.Any(a => a.Position.StartIndex == start && a.Name == CompletionText.Placeholder))
+                    return;
+
+                var props = HoverProvider.VisibleProps(definition).ToList();
+                if (props.Count == 0)
+                    return;
+                var passed = new HashSet<string>(arguments.Where(a => a.Position.StartIndex != start).Select(a => a.Name));
+                var items = new List<CompletionItem>();
+                foreach (var prop in props)
+                {
+                    if (passed.Contains(prop.Name))
+                        continue;
+                    var detail = prop.HasDefault
+                        ? $"{prop.TypeName} = {FormatDefault(prop.DefaultValue)}"
+                        : $"{prop.TypeName} (required)";
+                    items.Add(new CompletionItem(prop.Name, CompletionItemKind.Prop, detail, hasColon ? prop.Name : prop.Name + ": "));
+                }
+                result = new CompletionResult(items);
+            });
+            return result;
+        }
+
+        private static IReadOnlyList<CompletionItem> CallableNames(IEnumerable<DefinitionItem> definitions, FunctionRegistry registry)
         {
             var items = new List<CompletionItem>();
-            foreach (var definition in analysis.Definitions)
+            // The compiler tries definitions, then extensions, then functions.
+            // Keep only the reachable target for each case-sensitive call name.
+            var bound = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var definition in definitions)
             {
+                if (!bound.Add(definition.Name))
+                    continue;
                 var detail = HoverProvider.DefinitionSignature(definition);
                 items.Add(new CompletionItem(definition.Name, CompletionItemKind.Definition, detail, definition.Name));
             }
 
-            foreach (var name in TemplateFactory.RegisteredNames().Distinct().OrderBy(n => n, StringComparer.Ordinal))
+            foreach (var name in TemplateFactory.RegisteredNames().OrderBy(n => n, StringComparer.Ordinal))
             {
-                if (string.IsNullOrEmpty(name))
+                if (string.IsNullOrEmpty(name) || !bound.Add(name))
                     continue;
                 items.Add(new CompletionItem(name, CompletionItemKind.Extension, "extension", name));
             }
 
-            items.AddRange(FunctionItems(registry));
+            if (registry != null)
+                items.AddRange(FunctionItems(registry).Where(item => !bound.Contains(item.Label)));
             return items;
         }
 
@@ -200,6 +240,57 @@ namespace Heddle.LanguageServices.Completion
             return items;
         }
 
+        private static IReadOnlyList<PropDeclaration> PropsAt(DocumentAnalysis analysis, int start,
+            HeddleLanguageServiceOptions options, Func<string, string> readOpenText)
+        {
+            IReadOnlyList<PropDeclaration> props = Array.Empty<PropDeclaration>();
+            if (analysis.PropReads.Any(p => p.StartIndex == start))
+                DocumentAnalyzer.Rebind(analysis, analysis.Text, options, readOpenText, out _,
+                    observePropScope: (position, owner) =>
+                    {
+                        if (position == start)
+                            props = HoverProvider.VisibleProps(owner).ToList();
+                    });
+            return props;
+        }
+
+        internal static IReadOnlyList<ExType> ResolvePath(DocumentAnalysis analysis, int offset, string[] segments, bool root,
+            int start, HeddleLanguageServiceOptions options, Func<string, string> readOpenText, FunctionRegistry functions)
+        {
+            if (analysis.Receivers.TryGetValue(offset, out var receiver))
+            {
+                segments = receiver.Path;
+                if (receiver.Target is { } target)
+                {
+                    if (options.ExpressionMode == ExpressionMode.MemberPathsOnly)
+                        return Array.Empty<ExType>();
+                    // Rebind for every model, including failures, so an unrelated
+                    // import cannot change the call-site intersection.
+                    var types = DocumentAnalyzer.LiveReceiverTypes(analysis, offset, target, options, readOpenText, functions);
+                    return types.Select(type => ResolvePrefix(type, segments)).ToArray();
+                }
+                start = receiver.Start;
+                root = receiver.Root;
+            }
+            if (segments.Length == 0)
+                return Array.Empty<ExType>();
+            if (root)
+                return new[] { ResolvePrefix(analysis.Scopes.RootType, segments) };
+            if (segments[0] != "this")
+            {
+                var prop = PropsAt(analysis, start, options, readOpenText).FirstOrDefault(p => p.Name == segments[0]);
+                if (prop != null)
+                {
+                    var type = DocumentAnalyzer.ResolveType(prop.TypeName, analysis.Namespaces);
+                    return new[] { ResolvePrefix(type, segments.Skip(1).ToArray()) };
+                }
+            }
+            else
+                segments = segments.Skip(1).ToArray();
+            return analysis.Scopes.GetModelTypesAt(offset)
+                .Select(type => ResolvePrefix(type, segments)).ToArray();
+        }
+
         private static ExType ResolvePrefix(ExType baseType, string[] segments)
         {
             if (baseType == null || segments == null || segments.Length == 0)
@@ -216,11 +307,6 @@ namespace Heddle.LanguageServices.Completion
             }
 
             return null;
-        }
-
-        private static ExType FirstOrNull(IReadOnlyList<ExType> types)
-        {
-            return types != null && types.Count > 0 ? types[0] : null;
         }
 
         internal static string FormatSignature((string Name, MethodInfo Method, Type[] ParameterTypes, Type ReturnType) o)

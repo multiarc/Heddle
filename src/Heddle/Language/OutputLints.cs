@@ -89,20 +89,18 @@ namespace Heddle.Language
 
         /// <summary>
         /// Warning-only lint for bare <c>@(value)</c> blocks under the Html profile; classifies surrounding HTML
-        /// position. <paramref name="isHtmlProfile"/> is the profile in force where the chain sits, after any
-        /// <c>@profile()</c> flip earlier in the document.
+        /// position. The compiler supplies the effective carrier after compiling the body.
         /// </summary>
         internal static void ScanHtmlContextLint(OutputChain chain, List<BlockPosition> leftSpans,
-            ICollection<HeddleCompileWarning> warnings, string workingDocument, bool isHtmlProfile)
+            ICollection<HeddleCompileWarning> warnings, string workingDocument, bool encodedOutput)
         {
-            if (!isHtmlProfile)
-                return; // the explicit Html profile is the sole gate; cheapest check first.
+            if (!encodedOutput)
+                return;
 
             var leftmost = chain.Chain != null && chain.Chain.Count > 0 ? chain.Chain[0] : null;
             if (leftmost == null)
                 return;
-            // Only bodiless unnamed carriers warn; named encoders and bodied calls never do.
-            if (leftmost.ExtensionName.Length != 0 || !string.IsNullOrEmpty(leftmost.ParameterTemplate))
+            if (leftmost.ExtensionName.Length != 0)
                 return;
 
             var context = ClassifyHtmlContext(workingDocument, chain.BlockPosition.StartIndex, leftSpans);

@@ -7,7 +7,7 @@ namespace Heddle.LanguageServices
     public sealed class PropInfo
     {
         internal PropInfo(string name, string typeName, ExType type, bool isRequired, object defaultValue,
-            int declarationOffset, int declarationLength)
+            int declarationOffset, int declarationLength, string declaringDefinition, string sourcePath)
         {
             Name = name;
             TypeName = typeName;
@@ -16,8 +16,12 @@ namespace Heddle.LanguageServices
             DefaultValue = defaultValue;
             DeclarationOffset = declarationOffset;
             DeclarationLength = declarationLength;
+            DeclaringDefinition = declaringDefinition;
+            SourcePath = sourcePath;
         }
 
+        internal string DeclaringDefinition { get; }
+        internal string SourcePath { get; }
         public string Name { get; }
         public string TypeName { get; }
         public ExType Type { get; }

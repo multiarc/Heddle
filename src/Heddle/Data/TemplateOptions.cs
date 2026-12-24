@@ -58,7 +58,7 @@ namespace Heddle.Data {
         public System.Text.Encodings.Web.TextEncoder Encoder { get; set; }
 
         /// <summary>Per-render resource limits (output, ops, time). <c>null</c> (default) is unlimited with zero cost.
-        /// Absent from cache keys — does not affect compiled structure or bytes of successful renders.</summary>
+        /// Excluded from options equality. The dynamic resolver distinguishes budgets because cached templates enforce them.</summary>
         public RenderBudget RenderBudget { get; set; }
 
         public TemplateOptions() : this((string) null)
@@ -76,6 +76,15 @@ namespace Heddle.Data {
             OutputProfile = Heddle.Precompiled.HeddleBuildOptions.DefaultOutputProfile;
             TrimDirectiveLines = Heddle.Precompiled.HeddleBuildOptions.DefaultTrimDirectiveLines;
             PrecompiledStrictLoad = Heddle.Runtime.HeddleFeatures.StrictLoad;
+        }
+
+        // Isolate settings retained for a later compile, including a mutable render budget.
+        // Keep registries, encoders and host data by identity.
+        internal TemplateOptions Snapshot()
+        {
+            var copy = (TemplateOptions)MemberwiseClone();
+            copy.RenderBudget = RenderBudget?.Snapshot();
+            return copy;
         }
 
         public TemplateOptions(TemplateOptions value, string templateName = null)

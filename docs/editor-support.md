@@ -10,6 +10,17 @@ Everything is a projection of the real engine pipeline: the server contains no c
 own. The same [`Heddle.LanguageServices`](csharp-api.md) facade that powers the LSP is a public
 package you can host yourself.
 
+When hosting the facade, replace the span in `CompletionItem.Replacement` with `InsertText`
+when the span is present. This replaces the whole identifier even when the cursor is in the
+middle. Property suggestions preserve a colon already in the document. At the first argument
+both positional expressions and property names can be valid.
+
+Check `CompletionItem.RegionEdit` before applying a region suggestion.
+Its ranges use zero-based UTF-16 offsets in the original document. If `BaseStart` has a value,
+replace `BaseLength` code units there with `Label` first. Then replace `Length` code units at
+`Start` with `InsertText`. Apply both edits together to keep the names equal and preserve
+intervening comments. When `BaseStart` is null, `InsertText` already contains both names.
+
 ## Installing
 
 ### VS Code
@@ -76,8 +87,8 @@ The editor follows the same configuration surface the engine permits: every comp
 affects analysis has a key here, and its name is the option's own name camel‑cased, with the same
 default the engine and the build tier use.
 
-The options with **no** key are exactly these twelve, each for a stated reason — the list is gated
-against the parity test's own exclusion set, so it cannot quietly fall out of date:
+The following options have **no** configuration key. The parity test checks this list against
+the options the language service excludes.
 
 | Option | Why it has no key |
 | --- | --- |
@@ -107,6 +118,17 @@ An unrecognized value never breaks editing: the option keeps its default and the
 log line naming the accepted values (visible in the client's Heddle output channel). A key of the
 wrong JSON type is ignored the same way.
 
+The editor resolves `@partial(){{sidebar.heddle}}` under `rootPath` when `fileNamePostfix` is
+empty. With `.heddle` configured, use `@partial(){{sidebar}}`. After a successful first pass,
+the editor checks partials and runs delayed initialization in every expression mode. A nested
+error points to the outer partial call and names the file that produced the error.
+
+To bound work while editing, one document analysis can follow up to 64 nested partials and
+16,384 partial expansions. A cycle or insufficient stack space can stop traversal earlier.
+The `maxRecursionCount` setting controls definition recursion separately. In `fullCSharp`
+mode the editor checks generated C# through compilation and emission. It leaves binding
+of render delegates to the runtime.
+
 ::: warning The default output profile is `html`
 The editor, the engine and the build all default to `html`, so a workspace with no `outputProfile`
 sees the encoding lints (`HED2004` and friends) its build produces. If your templates
@@ -133,8 +155,10 @@ outside every `{{ … }}` sees the `@model` type's members (wherever in the file
 written), filtered by the same hidden-member rule the compiler applies. A document with no `@model`
 is dynamic, so it gets functions and keywords but no guessed members.
 
-**Types are stale until rebuild.** The editor loads your model assemblies as they are on disk;
-rebuild your project to pick up type changes.
+**After changing model types or exports**, rebuild the project and reload the assemblies.
+In VS Code, run **Heddle: Restart Language Server** from the Command Palette. In another
+editor, restart its Heddle LSP client. The server keeps a copy of the loaded assemblies in
+memory and does not watch DLLs for changes.
 
 ## Host registrations reach the editor via the export scan
 
@@ -161,10 +185,11 @@ which model assemblies to load; the build tier is told by a reference, which
 `HeddleTemplate.Register` reads at startup. Declaring it once covers the run and build tiers; point
 `assemblies` at the same DLLs and all three agree about what `@model Foo` names.
 
-**Exports follow the configured assemblies.** They are read from the same loaded copies the model
-types come from, every time the workspace loads: changing `assemblies` — in `.heddle-lsp.json` or the
-client settings — rescans, offers the new workspace's extensions and functions, and drops the previous
-one's; no restart is needed. A workspace built against a different engine version than the server's
+**Exports follow the configured assemblies.** When the client sends a configuration change, the
+server reloads the configured assemblies and rescans their exports. VS Code sends that change
+automatically when you edit `.heddle-lsp.json` or change the Heddle model, workspace or compile
+settings. Rebuilding a DLL at the same path does not trigger a configuration change.
+A workspace built against a different engine version than the server's
 is served by the server's engine (the log says so once); an export or member that needs something the
 server's engine does not have is skipped and named in the log, and the rest keeps working.
 
@@ -181,16 +206,17 @@ installed the extension still colors `.heddle` files from the grammar — no con
 
 | Symptom | Cause / fix |
 | --- | --- |
-| "language server not found" | Install the tool (`dotnet tool install --global Heddle.LanguageServer --version <x.y.z>`) or set `heddle.server.path`. |
-| "the .NET 10 runtime was not found" | Install the .NET 10 runtime. |
-| Types don't complete | No `assemblies` configured, or the project was not rebuilt. Check the paths in `.heddle-lsp.json`. |
-| A definition/prop shows stale types | Rebuild — model types update on rebuild, not on source edit. |
+| "language server not found" | Set `heddle.server.path` or install the tool (`dotnet tool install --global Heddle.LanguageServer --version <x.y.z>`). Restart the language server. |
+| "The .NET 10 runtime was not found" | Install the .NET 10 runtime and restart the language server. |
+| "Could not run dotnet --list-runtimes" | Check that `dotnet` is on `PATH` and that `dotnet --list-runtimes` lists `Microsoft.NETCore.App 10.x`. Restart VS Code after changing `PATH`. |
+| Types don't complete | Check the `assemblies` paths in the active configuration. Build the project and restart the language server. |
+| A definition or property shows stale types | Rebuild the model project and run **Heddle: Restart Language Server** in VS Code. |
 | An extension or function is not offered | The export attribute is missing, the method is not an eligible public static, or the assembly that exports it is not in `assemblies`. The server's log (`window/logMessage`) names every export it skipped and why. Exported names are the **lowercase** method names; lookup is ordinal and case‑sensitive. |
 
 ## Precompilation notes
 
-The editor reflects the last rebuild: model types, diagnostics and completions update on
-rebuild, not on source edit. The properties `HeddleObserveEngine`, `HeddleNodeFallback` and
+The editor uses the model types from the last assembly load. After rebuilding, restart the
+language server to refresh diagnostics and completions. The properties `HeddleObserveEngine`, `HeddleNodeFallback` and
 `HeddleEmitUtf8Pieces` have no editor effect — where set, the build warns `HED7037` and ignores them.
 
 See also: [syntax highlighting](syntax-highlighting.md) (grammar‑only setups),

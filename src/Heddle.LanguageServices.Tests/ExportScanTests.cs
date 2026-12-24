@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Heddle.LanguageServices;
@@ -12,6 +13,53 @@ namespace Heddle.LanguageServices.Tests
     /// </summary>
     public class ExportScanTests
     {
+        [Theory]
+        [InlineData(Heddle.Data.ExpressionMode.Native, false)]
+        [InlineData(Heddle.Data.ExpressionMode.MemberPathsOnly, false)]
+        [InlineData(Heddle.Data.ExpressionMode.FullCSharp, false)]
+        [InlineData(Heddle.Data.ExpressionMode.FullCSharp, true)]
+        public void AnalysisFinalizesDirectivesBeforeDisposal(Heddle.Data.ExpressionMode mode, bool useCSharp)
+        {
+            const string key = "Heddle.Tests.DirectiveLifetime";
+            using var workspace = new SynthesizedWorkspace();
+            string assembly = workspace.Emit("DirectiveLifetime",
+                "using Heddle.Core; using Heddle.Runtime; using Heddle.Data; using Heddle.Language; " +
+                "[assembly: Heddle.Attributes.ExportExtensions(typeof(Probe.Delayed))] namespace Probe { " +
+                "[Heddle.Attributes.ZeroOutput, Heddle.Attributes.ExtensionName(\"editorprobe\")] " +
+                "public class Delayed : AbstractExtension { " +
+                "private void Report(string value) => (System.AppContext.GetData(\"" + key + "\") as System.Action<string>)?.Invoke(value); " +
+                "public override ExType InitStart(InitContext c, ExType d, ExType t, ExType p) { " +
+                "base.InitStart(c,d,t,p); c.CompileScope.CompileContext.AddDelayedCompileTemplate(c.CompileScope,c.ParseContext,this); return null; } " +
+                "public override void CompleteInit(CompileScope s, ParseContext p) => Report(\"complete\"); " +
+                "protected override void Dispose(bool disposing) { if (disposing) Report(\"dispose\"); base.Dispose(disposing); } " +
+                "public override object ProcessData(in Scope scope) => null; " +
+                "public override void RenderData(in Scope scope) { } } }", SynthesizedWorkspace.RealEngine);
+            using var service = new HeddleLanguageService(new HeddleLanguageServiceOptions
+            {
+                AssemblyPaths = new[] { assembly, CorpusFixture.ModelAssemblyPath },
+                ExpressionMode = mode
+            });
+            var events = new List<string>();
+            AppContext.SetData(key, (Action<string>)events.Add);
+            try
+            {
+                var snapshot = service.Analyze("doc.heddle", "@model(){{Corpus.Blog}}\n@editorprobe()" +
+                    (useCSharp ? " @(@ new Corpus.Article())" : ""), 1);
+                Assert.Empty(snapshot.Diagnostics);
+                Assert.Equal(useCSharp, snapshot.CSharpTierUsed);
+                Assert.Equal(new[] { "complete", "dispose" }, events);
+
+                events.Clear();
+                var broken = service.Analyze("doc.heddle", "@editorprobe() @(Nonexistent)", 2);
+                Assert.NotEmpty(broken.Diagnostics);
+                Assert.Equal(new[] { "dispose" }, events);
+            }
+            finally
+            {
+                AppContext.SetData(key, null);
+            }
+        }
+
         [Fact]
         public void ScanRegistersExtensionIntoTemplateFactory()
         {
@@ -35,6 +83,32 @@ namespace Heddle.LanguageServices.Tests
             using var service = CorpusFixture.NewTypelessService();
             // No exports → Functions null (= FunctionRegistry.Default — bare-host parity).
             Assert.Null(service.Functions);
+        }
+
+        [Fact]
+        public void DisablingWorkspaceAssembliesSkipsLoadingAndWithdrawsPreviousExportsOnReload()
+        {
+            const string switchName = "Heddle.LanguageServices.WorkspaceAssembliesEnabled";
+            bool original = !AppContext.TryGetSwitch(switchName, out bool enabled) || enabled;
+            using var service = CorpusFixture.NewTypedService();
+            Assert.True(service.Functions.Contains("titlecase"));
+            try
+            {
+                AppContext.SetSwitch(switchName, false);
+                service.ReloadModelAssemblies();
+                Assert.Null(service.Functions);
+                service.Analyze("doc.heddle", "@", 1);
+                Assert.DoesNotContain("badge", CorpusFixture.Labels(service.GetCompletions("doc.heddle", 1)));
+
+                using var disabled = CorpusFixture.NewTypedService();
+                disabled.ReloadModelAssemblies();
+                Assert.Null(disabled.LastUnloadedModelContext);
+                Assert.Null(disabled.Functions);
+            }
+            finally
+            {
+                AppContext.SetSwitch(switchName, original);
+            }
         }
 
         private const string Exporting =

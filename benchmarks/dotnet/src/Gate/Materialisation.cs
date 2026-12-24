@@ -39,11 +39,13 @@ namespace Heddle.Benchmarks.Dotnet.Gate
         /// </summary>
         public sealed class ChecksumTextWriter : TextWriter
         {
+            private readonly StringBuilder _text = new StringBuilder();
             private ulong _hash = FnvOffset;
+            public override string ToString() => _text.ToString();
             public long Count { get; private set; }
             public ulong Hash => _hash;
 
-            public void Reset() { _hash = FnvOffset; Count = 0; }
+            public void Reset() { _text.Clear(); _hash = FnvOffset; Count = 0; }
 
             // UTF-16: this writer consumes chars. Reporting UTF8 here was simply untrue, and nothing
             // reads it -- but a gate writer that misdescribes itself is the wrong thing to leave.
@@ -51,6 +53,7 @@ namespace Heddle.Benchmarks.Dotnet.Gate
 
             public override void Write(char value)
             {
+                _text.Append(value);
                 _hash = (_hash ^ value) * FnvPrime;
                 Count++;
             }

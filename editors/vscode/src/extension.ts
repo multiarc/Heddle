@@ -12,13 +12,32 @@ import {
 let client: LanguageClient | undefined;
 const PINNED_VERSION = '3.0.0';
 const INSTALL_HINT =
-  `Heddle language server not found. Install it with: dotnet tool install --global Heddle.LanguageServer --version ${PINNED_VERSION} — or install the .NET 10 runtime.`;
+  `Heddle language server not found. Set heddle.server.path or run dotnet tool install --global Heddle.LanguageServer --version ${PINNED_VERSION}`;
 
 export function activate(context: vscode.ExtensionContext): void {
+  const output = vscode.window.createOutputChannel('Heddle Language Server', { log: true });
+  const configFile = vscode.workspace.createFileSystemWatcher('**/.heddle-lsp.json');
+  const reconfigure = () => client?.sendNotification('workspace/didChangeConfiguration', {
+    settings: readSettings()
+  });
   context.subscriptions.push(
-    vscode.commands.registerCommand('heddle.restartServer', () => restart(context))
+    output,
+    configFile,
+    configFile.onDidCreate(reconfigure),
+    configFile.onDidChange(reconfigure),
+    configFile.onDidDelete(reconfigure),
+    vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('heddle.model') || event.affectsConfiguration('heddle.workspace') ||
+          event.affectsConfiguration('heddle.compile')) {
+        return reconfigure();
+      }
+    }),
+    vscode.commands.registerCommand('heddle.restartServer', async () => {
+      await deactivate();
+      start(context, output);
+    })
   );
-  start(context);
+  start(context, output);
 }
 
 export async function deactivate(): Promise<void> {
@@ -28,31 +47,22 @@ export async function deactivate(): Promise<void> {
   }
 }
 
-function restart(context: vscode.ExtensionContext): void {
-  deactivate().then(() => start(context));
-}
-
-function start(context: vscode.ExtensionContext): void {
-  // A LogOutputChannel (createOutputChannel with { log: true }) — vscode-languageclient's
-  // LanguageClientOptions.outputChannel requires LogOutputChannel; it still satisfies the plain
-  // OutputChannel parameters (discoverServer / hasDotnet10) since LogOutputChannel extends it.
-  const output = vscode.window.createOutputChannel('Heddle Language Server', { log: true });
-  const server = discoverServer(context, output);
-  if (!server) {
-    // No server: the extension stays active so the TextMate grammar keeps coloring (success criterion 5).
-    vscode.window.showErrorMessage(INSTALL_HINT);
-    output.appendLine(INSTALL_HINT);
+function start(context: vscode.ExtensionContext, output: vscode.LogOutputChannel): void {
+  const server = discoverServer(context);
+  if (typeof server === 'string') {
+    // Report discovery failures once and keep TextMate coloring active.
+    output.error(server);
+    void vscode.window.showErrorMessage(server);
     return;
   }
 
-  const serverOptions: ServerOptions = server;
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: 'file', language: 'heddle' }],
     initializationOptions: readSettings(),
     outputChannel: output
   };
 
-  client = new LanguageClient('heddle', 'Heddle Language Server', serverOptions, clientOptions);
+  client = new LanguageClient('heddle', 'Heddle Language Server', server, clientOptions);
   client.start();
 }
 
@@ -70,10 +80,7 @@ function readSettings(): Record<string, unknown> {
   };
 }
 
-function discoverServer(
-  context: vscode.ExtensionContext,
-  output: vscode.OutputChannel
-): ServerOptions | undefined {
+function discoverServer(context: vscode.ExtensionContext): ServerOptions | string {
   const config = vscode.workspace.getConfiguration('heddle');
 
   // 1. Explicit path setting — an explicit setting must not be silently overridden.
@@ -82,19 +89,37 @@ function discoverServer(
     return launch(explicit);
   }
 
-  if (!hasDotnet10(output)) {
-    return undefined;
+  try {
+    const runtimes = execFileSync('dotnet', ['--list-runtimes'], { encoding: 'utf8' });
+    if (!runtimes.includes('Microsoft.NETCore.App 10.')) {
+      return 'The .NET 10 runtime was not found. Install it and restart the Heddle language server.';
+    }
+  } catch {
+    return 'Could not run dotnet --list-runtimes. Install the .NET 10 runtime, check that dotnet is on PATH and restart VS Code.';
   }
 
   // 2. Bundled server (per-RID publish output under server/).
   const bundled = context.asAbsolutePath(path.join('server', 'Heddle.LanguageServer.dll'));
   if (fs.existsSync(bundled)) {
-    // `dotnet exec` runs a local file — unrelated to the rejected feed-restoring `dotnet tool exec`.
-    return { command: 'dotnet', args: ['exec', bundled], transport: TransportKind.stdio };
+    return launch(bundled);
   }
 
-  // 3. heddle-lsp on PATH.
-  return { command: 'heddle-lsp', args: [], transport: TransportKind.stdio };
+  // 3. Resolve the global tool before starting the client so a missing tool gets the install hint.
+  const windows = process.platform === 'win32';
+  const tool = windows ? 'heddle-lsp.exe' : 'heddle-lsp';
+  for (const entry of (process.env.PATH || '').split(path.delimiter)) {
+    const dir = windows ? entry.replace(/^"(.*)"$/, '$1') : entry;
+    // A global tool must not be resolved relative to an open workspace.
+    if (!path.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, tool);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return launch(candidate);
+    } catch {
+      // Missing or inaccessible PATH entry. Keep looking.
+    }
+  }
+  return INSTALL_HINT;
 }
 
 function launch(serverPath: string): ServerOptions {
@@ -102,20 +127,4 @@ function launch(serverPath: string): ServerOptions {
     return { command: 'dotnet', args: ['exec', serverPath], transport: TransportKind.stdio };
   }
   return { command: serverPath, args: [], transport: TransportKind.stdio };
-}
-
-function hasDotnet10(output: vscode.OutputChannel): boolean {
-  try {
-    const runtimes = execFileSync('dotnet', ['--list-runtimes'], { encoding: 'utf8' });
-    if (runtimes.includes('Microsoft.NETCore.App 10.')) {
-      return true;
-    }
-    output.appendLine('The .NET 10 runtime was not found (dotnet --list-runtimes).');
-    vscode.window.showErrorMessage(INSTALL_HINT);
-    return false;
-  } catch {
-    output.appendLine('Could not run `dotnet --list-runtimes`. Is the .NET SDK/runtime installed?');
-    vscode.window.showErrorMessage(INSTALL_HINT);
-    return false;
-  }
 }

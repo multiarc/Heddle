@@ -7,7 +7,7 @@
   -->
   <PropertyGroup>
     <!-- The release line, stated once. The statements that cannot live here — npm manifests, the VS Code
-         extension's NuGet tool pin, the LSP workflow's explicit version argument, the prose release-line sentences —
+         extension's NuGet tool pin, the prose release-line sentences —
          are held in step by VersionConsistencyTests.
          VersionPrefix, not Version, so CI's release job can override the whole thing from the tag (-p:Version, which
          carries any alpha/beta/rc suffix), and a local `dotnet pack` version-suffix argument of `beta.N` still

@@ -12,23 +12,32 @@ using Heddle.Strings.Core;
 
 namespace Heddle.Runtime {
     internal class RuntimeDocument : IDataProcessor {
+        internal static readonly IProcessStrategy EmptyStrategy = new NormalStrategy(Array.Empty<DataProcessor>());
+
         private readonly DataProcessor[] _optimizedElements;
         private readonly IDataProcessor _singleProcessor;
         private readonly bool _canDoFullOptimize;
         private readonly CompileScope _context;
+        // Directives are absent from the render sequence but still own compiled extensions.
+        private readonly List<TemplateChain> _directives;
 
-        public RuntimeDocument(string document, DocumentElement[] executeItems, CompileScope context)
+        public RuntimeDocument(string document, DocumentElement[] executeItems, CompileScope context,
+            List<TemplateChain> directives = null)
         {
+            _directives = directives;
             Document = document;
             _context = context ?? throw new ArgumentNullException(nameof(context));
             NeedsLocals = ComputeNeedsLocals(executeItems);
             var optimizedElements = OptimizeCallTree(executeItems, document, out _canDoFullOptimize);
+            HasProcessors = optimizedElements.Count != 0;
             if (optimizedElements.Count == 1)
             {
                 _singleProcessor = optimizedElements.First();
             }
             _optimizedElements = GetDocumentPieces(optimizedElements, document);
-            if (_optimizedElements.Length == 1)
+            if (Empty)
+                Strategy = EmptyStrategy;
+            else if (_optimizedElements.Length == 1)
             {
                 if (_optimizedElements[0].Piece != null)
                     Strategy = new DocumentStrategy(_optimizedElements[0].Piece);
@@ -171,6 +180,36 @@ namespace Heddle.Runtime {
             return false;
         }
 
+        // Definition bodies may share items, including cycles. Walk only render edges,
+        // never the removed directives that are about to be retired.
+        internal void CollectRenderItems(HashSet<TemplateItem> live)
+        {
+            foreach (var piece in _optimizedElements)
+                Visit(piece.Processor);
+
+            void Visit(IDataProcessor processor)
+            {
+                if (processor is TemplateChain chain)
+                {
+                    foreach (var child in chain.ItemsToExecute)
+                        Visit(child);
+                    return;
+                }
+                if (!(processor is TemplateItem item) || !live.Add(item))
+                    return;
+                if (item.Parameter is ChainedParameter argument)
+                    Visit(argument.Processor);
+                var extension = (item.Extension as Core.ExtensionParameterCarrier)?.Inner ?? item.Extension;
+                (extension as Core.AbstractExtension)?.CompiledBody?.CollectRenderItems(live);
+                if (extension is Core.DefinitionBaseExtension definition)
+                    definition.DefinitionParameterTemplate?.CompiledBody?.CollectRenderItems(live);
+                if (extension is Extensions.PartialExtension partial)
+                    partial.ChildDocument?.CollectRenderItems(live);
+                if (extension is Extensions.RefusalFragmentExtension fragment)
+                    fragment.Fragment.CollectRenderItems(live);
+            }
+        }
+
         public IProcessStrategy Strategy { get; }
 
         public object ProcessData(in Scope scope) => Strategy.Execute(scope);
@@ -182,7 +221,10 @@ namespace Heddle.Runtime {
 
         public BlockPosition Position { get; set; }
 
-        public bool Empty => _optimizedElements.Count(e => e.Processor != null) == 0;
+        public bool Empty => _optimizedElements.Length == 0;
+
+        // Literal text contributes output, but does not make an extension body executable.
+        internal bool HasProcessors { get; }
 
         public bool CanOptimizeSelf => _singleProcessor != null && _canDoFullOptimize;
 
@@ -196,6 +238,9 @@ namespace Heddle.Runtime {
                 {
                     processor.Processor?.Dispose();
                 }
+                if (_directives != null)
+                    foreach (var chain in _directives)
+                        chain.Dispose();
                 _context.Dispose();
                 GC.SuppressFinalize(this);
             }
@@ -231,6 +276,12 @@ namespace Heddle.Runtime {
             }
         }
 
+        // A literal may complete a scalar split at a dynamic boundary. Only intact
+        // boundaries can be transcoded before the surrounding writes are known.
+        private static byte[] EncodeLiteral(string text) =>
+            text.Length > 0 && (char.IsLowSurrogate(text[0]) || char.IsHighSurrogate(text[text.Length - 1]))
+                ? null : Encoding.UTF8.GetBytes(text);
+
         private sealed class DocumentStrategy : IProcessStrategy
         {
             private readonly string _document;
@@ -239,7 +290,7 @@ namespace Heddle.Runtime {
             public DocumentStrategy(string document)
             {
                 _document = document;
-                _documentUtf8 = Encoding.UTF8.GetBytes(document);
+                _documentUtf8 = EncodeLiteral(document);
             }
 
             public string Execute(in Scope scope) => _document;
@@ -249,7 +300,7 @@ namespace Heddle.Runtime {
             // never-bypass-encoding invariant is untouched.
             public void Render(in Scope scope)
             {
-                if (scope.Renderer is IUtf8ScopeRenderer u8) u8.RenderUtf8(_documentUtf8);
+                if (_documentUtf8 != null && scope.Renderer is IUtf8ScopeRenderer u8) u8.RenderUtf8(_documentUtf8);
                 else scope.Renderer.Render(_document);
             }
         }
@@ -300,7 +351,7 @@ namespace Heddle.Runtime {
                 // the trade for not re-transcoding every static piece on every UTF-8 render.
                 for (var i = 0; i < _processors.Length; i++)
                     if (_processors[i].Piece != null)
-                        _processors[i].PieceUtf8 = Encoding.UTF8.GetBytes(_processors[i].Piece);
+                        _processors[i].PieceUtf8 = EncodeLiteral(_processors[i].Piece);
             }
 
             public string Execute(in Scope scope)
@@ -329,7 +380,7 @@ namespace Heddle.Runtime {
                     var element = _processors[i];
                     if (element.Piece != null)
                     {
-                        if (u8 != null) u8.RenderUtf8(element.PieceUtf8);
+                        if (u8 != null && element.PieceUtf8 != null) u8.RenderUtf8(element.PieceUtf8);
                         else scope.Renderer.Render(element.Piece);
                     }
                     else

@@ -114,12 +114,16 @@ namespace Heddle.LanguageServer.Protocol
         public string TriggerCharacter { get; init; }
     }
 
+    public sealed record TextEdit(Range Range, string NewText);
+
     public sealed record CompletionItem
     {
         public string Label { get; init; }
         public int Kind { get; init; }
         public string Detail { get; init; }
         public string InsertText { get; init; }
+        public TextEdit TextEdit { get; init; }
+        public TextEdit[] AdditionalTextEdits { get; init; }
     }
 
     public sealed record HoverParams(TextDocumentIdentifier TextDocument, Position Position);

@@ -1,3 +1,4 @@
+using System;
 using Heddle.Attributes;
 using Heddle.Core;
 using Heddle.Data;
@@ -13,7 +14,9 @@ namespace Heddle.Extensions
     public class OutExtension : AbstractExtension
     {
         private bool _slotMode;
+        private bool _forwardValue;
         private bool _composedGuard;
+        private Func<object, object> _convertSlot;
 
         private const string GuardMessage =
             "'@out' expected the definition's projected content on the chained channel; it cannot take a value after a chained call.";
@@ -59,6 +62,10 @@ namespace Heddle.Extensions
                             $"The slot value type {dataType.Type} is not assignable to the declared slot parameter type {slotType.Type}."
                                 .ToError(source.Position, HeddleDiagnosticIds.SlotValueTypeMismatch));
                     }
+                    else
+                    {
+                        _convertSlot = PropConversion.BuildNumericConvert(dataType.Type, slotType.Type);
+                    }
                 }
 
                 base.InitStart(initContext, chainedType, parent, null);
@@ -77,22 +84,32 @@ namespace Heddle.Extensions
             }
 
             base.InitStart(initContext, chainedType, parent, null);
-            return chainedType;
+            // Only a terminal output needs text. An enclosing call can consume
+            // the actual typed value, such as the integer index of a loop.
+            _forwardValue = !InnerExist && (initContext.IsArgument || initContext.IsChainedConsumer);
+            return _forwardValue ? chainedType : typeof(string);
+        }
+
+        private Scope Project(in Scope scope)
+        {
+            if (_composedGuard || scope.SlotCarrier == null)
+                throw new TemplateProcessingException(GuardMessage);
+            var value = _convertSlot == null ? scope.ModelData : _convertSlot(scope.ModelData);
+            return scope.SlotCarrier.InvocationScope.Model(value);
         }
 
         public override object ProcessData(in Scope scope)
         {
             if (_slotMode)
             {
-                var carrier = scope.SlotCarrier;
-                if (_composedGuard || carrier == null)
-                    throw new TemplateProcessingException(GuardMessage);
-                var projectionScope = carrier.InvocationScope.Model(scope.ModelData);
-                return carrier.RenderCallerContent(projectionScope);
+                var projectionScope = Project(scope);
+                return scope.SlotCarrier.RenderCallerContent(projectionScope);
             }
 
-            if (!InnerExist)
+            if (_forwardValue)
                 return scope.ChainedData;
+            if (!InnerExist)
+                return scope.ChainedData?.ToString() ?? string.Empty;
 
             var innerScope = scope.Model(scope.ChainedData, scope.ParentModelData);
             return GetInnerResult(innerScope);
@@ -102,21 +119,14 @@ namespace Heddle.Extensions
         {
             if (_slotMode)
             {
-                var carrier = scope.SlotCarrier;
-                if (_composedGuard || carrier == null)
-                    throw new TemplateProcessingException(GuardMessage);
-                var projectionScope = carrier.InvocationScope.Model(scope.ModelData);
-                carrier.RenderCallerContentInto(projectionScope);
+                var projectionScope = Project(scope);
+                scope.SlotCarrier.RenderCallerContentInto(projectionScope);
                 return;
             }
 
             if (!InnerExist)
             {
-                // A static-only body is inert, so emit ONLY the chained value: without this return, control falls
-                // through to RenderInnerResult and ALSO emits the inert body, rendering both. Stringify a
-                // non-string, which a plain 'as string' would silently drop.
-                var chained = scope.ChainedData;
-                scope.Renderer.Render(chained is string chainedString ? chainedString : chained?.ToString());
+                scope.Renderer.Render(scope.ChainedData?.ToString() ?? string.Empty);
                 return;
             }
 

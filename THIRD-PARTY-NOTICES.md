@@ -52,7 +52,7 @@ so it is the authoritative list:
 | Component | License |
 | --- | --- |
 | vscode-languageclient, vscode-languageserver-protocol, vscode-languageserver-types, vscode-languageserver-textdocument, vscode-jsonrpc | MIT |
-| minimatch | BlueOak-1.0.0 |
+| minimatch, @isaacs/nonrecursive-glob-match | BlueOak-1.0.0 |
 | brace-expansion, balanced-match | MIT |
 | semver | ISC |
 
@@ -65,12 +65,15 @@ them instead:
 
 | Component | License | Carried by |
 | --- | --- | --- |
-| Microsoft.CodeAnalysis.CSharp (Roslyn) | MIT | Heddle.Tool, Heddle.LanguageServer, Heddle.Build |
+| Microsoft.CodeAnalysis.Common, Microsoft.CodeAnalysis.CSharp (Roslyn) | MIT | Heddle.Tool, Heddle.LanguageServer, Heddle.Build |
 | Microsoft.CSharp | MIT | Heddle.Tool, Heddle.LanguageServer, Heddle.Build |
-| Microsoft.Extensions.FileProviders.Embedded | MIT | Heddle.Tool, Heddle.LanguageServer, Heddle.Build |
+| Microsoft.Extensions.FileProviders.Abstractions, Microsoft.Extensions.FileProviders.Embedded, Microsoft.Extensions.Primitives | MIT | Heddle.Tool, Heddle.LanguageServer, Heddle.Build |
 | System.Memory, System.Text.Encodings.Web | MIT | Heddle.Tool, Heddle.LanguageServer, Heddle.Build |
 | Antlr4.Runtime.Standard | BSD-3-Clause | Heddle.Tool, Heddle.LanguageServer, Heddle.Build |
-| StreamJsonRpc | MIT | Heddle.LanguageServer |
+| StreamJsonRpc, Nerdbank.Streams | MIT | Heddle.LanguageServer |
+| MessagePack, MessagePack.Annotations, Microsoft.NET.StringTools | MIT | Heddle.LanguageServer |
+| Nerdbank.MessagePack, PolyType, Newtonsoft.Json | MIT | Heddle.LanguageServer |
+| Microsoft.VisualStudio.Threading.Only, Microsoft.VisualStudio.Validation | MIT | Heddle.LanguageServer |
 | System.Reflection.Metadata | MIT | Heddle.Build (beside the MSBuild task) |
 
 ---
@@ -101,5 +104,4 @@ artifact.
 | xunit.v3 (on Microsoft.Testing.Platform) | Apache-2.0 | Unit tests |
 | BenchmarkDotNet | MIT | Performance benchmarks |
 | Microsoft.AspNetCore.Mvc.* (Razor) | MIT | Benchmark comparison baseline |
-| Newtonsoft.Json | MIT | Test/benchmark data |
 | VitePress, Vue, Mermaid, Shiki (and transitive deps) | MIT / ISC / BSD | Documentation site |

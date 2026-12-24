@@ -51,9 +51,7 @@ namespace Heddle.Tests
             if (!template.CompileResult.Success)
                 return null;
 
-            var field = typeof(HeddleTemplate).GetField("_runtimeDocument",
-                BindingFlags.NonPublic | BindingFlags.Instance);
-            var document = (RuntimeDocument) field.GetValue(template);
+            var document = template.CurrentDocument;
             if (document == null)
                 return null;
             return document.Document == "[]";

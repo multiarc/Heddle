@@ -52,6 +52,9 @@ namespace Heddle.Language.Expressions
                     parseContext.AddToken(hop.MEMBER_P(), HeddleTokenType.MemberSelector);
                     parseContext.AddToken(hop.ID(), HeddleTokenType.Id);
                     var id = hop.ID().GetText().Trim();
+                    if (parseContext.ProvideLanguageFeatures && parseContext.ImportOrigin == null &&
+                        (inner is PathNode path ? path.Target : inner) is { } receiver)
+                        parseContext.Navigation.ReceiverExpressions[hop.ID().Symbol.StartIndex] = receiver;
                     if (inner is PathNode p)
                     {
                         var segments = new List<string>(p.Segments) { id };

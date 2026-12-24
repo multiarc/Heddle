@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using Heddle.Data;
+using Heddle.Language;
 using Heddle.Native;
 using Heddle.Precompiled;
 using Heddle.Precompiled.CompiledForm;
@@ -92,6 +93,18 @@ namespace Heddle.Tool.Compile
                     return 1;
                 }
 
+                // A reference obtained from NuGet has a package identity in addition to its
+                // numeric assembly version. Preserve the assembly check for file/project references.
+                if (!string.IsNullOrEmpty(request.EnginePackageVersion) &&
+                    !string.Equals(PackageIdentity(buildVersion), PackageIdentity(request.EnginePackageVersion),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    diagnostics.Error(request.Project, HeddleDiagnosticIds.BuildEngineVersionMismatch,
+                        "Heddle.Build " + buildVersion + " cannot compile for Heddle " +
+                        request.EnginePackageVersion + ". Reference the same version of both packages.");
+                    return 1;
+                }
+
                 if (referenced != hostEngine)
                 {
                     diagnostics.Error(request.Project, HeddleDiagnosticIds.BuildEngineVersionMismatch,
@@ -140,6 +153,7 @@ namespace Heddle.Tool.Compile
             // source or stamp — so a following real build finds its outputs out of date.
             if (request.StubsOnly != null)
             {
+                var settings = ProbeSettings(request, templates);
                 var stubs = new List<SourceEmitter.StubTemplate>();
                 foreach (var template in templates)
                 {
@@ -148,7 +162,7 @@ namespace Heddle.Tool.Compile
                     stubs.Add(new SourceEmitter.StubTemplate
                     {
                         Sanitized = SanitizeName.ForKey(template.Key),
-                        ModelTypeName = StubModelName(template)
+                        ModelTypeName = StubModelName(template, settings)
                     });
                 }
 
@@ -209,17 +223,19 @@ namespace Heddle.Tool.Compile
 
                 if (request.Probe != null)
                 {
-                    Probe.Run(request, templates, images, generatedNamespace);
+                    Probe.Run(request, templates, images, generatedNamespace, ProbeSettings(request, templates));
                     return 0;
                 }
 
                 // The disk-served imports of the previous compile stand for this one's: the set is a
                 // function of the item set, the template root and the files it reaches, so a change in
                 // any of them already moves the digest, and the compile below records what it read.
+                bool recording = !string.IsNullOrEmpty(request.DiskImports);
                 IReadOnlyList<DiskImportRead> previous = DiskImports.Read(request.DiskImports);
                 string digest = Stamp.Compute(buildVersion, request, templates, previous, false);
                 if (string.Equals(Stamp.Read(request.Stamp), digest, StringComparison.Ordinal) &&
-                    File.Exists(request.ArtifactOut) && File.Exists(request.SourceOut))
+                    File.Exists(request.ArtifactOut) && File.Exists(request.SourceOut) &&
+                    (!recording || File.Exists(request.DiskImports)))
                 {
                     stdout.WriteLine("up to date");
                     return 0;
@@ -248,8 +264,12 @@ namespace Heddle.Tool.Compile
                 IReadOnlyList<DiskImportRead> read = diskImports.Reads;
                 try
                 {
-                    WriteOutputs(request, outcome, generatedNamespace);
-                    DiskImports.Write(request.DiskImports, read);
+                    // Certify exactly the text served during this compile. A caller that requests
+                    // no import list can only reconstruct the original, item-only digest.
+                    if (recording)
+                        digest = Stamp.Compute(buildVersion, request, templates, read, diskImports.Unrecorded);
+                    WriteOutputs(request, outcome, generatedNamespace, read, digest,
+                        certified: !recording || !diskImports.Unrecorded);
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
@@ -260,16 +280,6 @@ namespace Heddle.Tool.Compile
                     return 1;
                 }
 
-                // Stamped over what this compile read, not over what the last one did, so the next
-                // run's check finds the digest its own list computes. With nowhere to record that, the
-                // stamp covers the same list the check used: a caller that asks for no record gets no
-                // disk-import tracking, rather than a stamp no later check can ever reconstruct.
-                bool recording = !string.IsNullOrEmpty(request.DiskImports);
-                Stamp.Write(request.Stamp,
-                    recording
-                        ? Stamp.Compute(buildVersion, request, templates, read, diskImports.Unrecorded)
-                        : digest,
-                    certified: !recording || !diskImports.Unrecorded);
                 return 0;
             }
         }
@@ -361,6 +371,17 @@ namespace Heddle.Tool.Compile
 
         private static string FormatVersion(Version version) =>
             version == null ? "0.0.0" : PrecompiledSchema.FormatEngineVersion(version);
+
+        // NuGet ignores build metadata and normalizes a zero fourth version component.
+        private static string PackageIdentity(string value)
+        {
+            string version = value.Split('+')[0];
+            int dash = version.IndexOf('-');
+            string number = dash < 0 ? version : version.Substring(0, dash);
+            return Version.TryParse(number, out var parsed) && parsed.Revision <= 0
+                ? FormatVersion(parsed) + version.Substring(number.Length)
+                : version;
+        }
 
         /// <summary>Derives keys, registered names and the duplicate/case-twin/sanitized checks.
         /// Returns false when an error was reported.</summary>
@@ -624,11 +645,22 @@ namespace Heddle.Tool.Compile
             };
         }
 
-        private static string StubModelName(TemplateInput template)
+        private static ParserSettings ProbeSettings(CompileRequest request, List<TemplateInput> templates)
+        {
+            var contents = ImportContents(request, templates);
+            return new ParserSettings
+            {
+                RootPath = request.Root,
+                ImportReader = ImportMap.ReaderFor(contents, request.Root),
+                ImportIdentifier = ImportMap.IdentifierFor(contents, request.Root)
+            };
+        }
+
+        private static string StubModelName(TemplateInput template, ParserSettings settings)
         {
             if (!string.IsNullOrEmpty(template.Item.ModelType))
                 return template.Item.ModelType;
-            string scanned = Probe.ScanModelDirective(template.Text);
+            string scanned = Probe.ReadDirectives(template.Text, settings).Model;
             return string.IsNullOrEmpty(scanned) ? "object" : scanned;
         }
 
@@ -745,13 +777,19 @@ namespace Heddle.Tool.Compile
             }
 
             Type modelType = null;
-            string directive = Probe.ScanModelDirective(template.Text);
+            var directives = Probe.ReadDirectives(template.Text, new ParserSettings
+            {
+                RootPath = request.Root,
+                ImportReader = imports.Reader,
+                ImportIdentifier = imports.Identifier
+            });
+            string directive = directives.Model;
             string spelling = !string.IsNullOrEmpty(template.Item.ModelType)
                 ? template.Item.ModelType
                 : directive;
             if (!string.IsNullOrEmpty(spelling))
             {
-                modelType = images.ResolveModelType(spelling, Probe.ScanUsingDirectives(template.Text));
+                modelType = images.ResolveModelType(spelling, directives.Usings);
                 if (modelType == null)
                 {
                     diagnostics.Error(template.FullPath,
@@ -769,8 +807,7 @@ namespace Heddle.Tool.Compile
                     Type directiveType = null;
                     try
                     {
-                        directiveType = Heddle.Helpers.ReflectionHelper.ResolveType(directive,
-                            Probe.ScanUsingDirectives(template.Text));
+                        directiveType = Heddle.Helpers.ReflectionHelper.ResolveType(directive, directives.Usings);
                     }
                     catch (Exception)
                     {
@@ -787,7 +824,8 @@ namespace Heddle.Tool.Compile
                 }
             }
 
-            ExType modelEx = modelType == null ? ExType.Dynamic : new ExType(modelType);
+            ExType modelEx = modelType == null || spelling == Heddle.Helpers.CSharpTypeNames.DynamicAlias
+                ? ExType.Dynamic : new ExType(modelType);
             var templateOptions = new TemplateOptions(Path.GetFileNameWithoutExtension(template.FullPath))
             {
                 RootPath = request.Root,
@@ -800,19 +838,34 @@ namespace Heddle.Tool.Compile
                 Functions = options.Functions
             };
 
-            var context = new CompileContext(templateOptions, modelEx);
-            context.DeferUnboundFunctions = true;
-            context.RecordForm = true;
-            context.FormRecord.HostImplementationImages = options.HostImplementationImages;
-            // Composition imports resolve against the invocation's items first: every key and
-            // validated registered name serves its text, anything else reads off disk. The same
-            // contract the loader honors from the artifact rows, so build and load expand alike.
-            context.ImportReader = imports.Reader;
-            context.ImportIdentifier = imports.Identifier;
+            CompileContext RecordingContext(ExType type)
+            {
+                var recording = new CompileContext(templateOptions, type)
+                {
+                    DeferUnboundFunctions = true,
+                    RecordForm = true,
+                    ImportReader = imports.Reader,
+                    ImportIdentifier = imports.Identifier
+                };
+                recording.FormRecord.HostImplementationImages = options.HostImplementationImages;
+                return recording;
+            }
+
+            var context = RecordingContext(modelEx);
             HeddleTemplate compiled;
             try
             {
                 compiled = new HeddleTemplate(template.Text, context);
+                // An imported @model can be invisible to the entry-file probe. Replay starts
+                // with the row's model, so record every body under that same initial type.
+                if (context.HasModelDirective && context.RootScopeType != modelEx &&
+                    string.IsNullOrEmpty(template.Item.ModelType) && compiled.CompileResult.Success)
+                {
+                    modelEx = context.RootScopeType;
+                    compiled.Dispose();
+                    context = RecordingContext(modelEx);
+                    compiled = new HeddleTemplate(template.Text, context);
+                }
             }
             catch (Exception ex)
             {
@@ -896,6 +949,23 @@ namespace Heddle.Tool.Compile
             if (failed || !compiled.CompileResult.Success)
                 return null;
 
+            // The probe sees only a spelling in the entry file. Composition can bring
+            // in a root @model from a library. Use the actual compiled type for both the
+            // artifact and the generated wrapper, including an explicit dynamic model.
+            if (context.HasModelDirective)
+            {
+                var boundModel = context.RootScopeType;
+                if (!string.IsNullOrEmpty(template.Item.ModelType) && modelEx != boundModel)
+                {
+                    diagnostics.Error(template.FullPath,
+                        HeddleDiagnosticIds.BuildConflictingModelTypeDeclarations,
+                        Format(HeddleDiagnosticIds.BuildConflictingModelTypeDeclarations,
+                            template.Item.ModelType, boundModel.ToString(), modelEx, boundModel));
+                    return null;
+                }
+                modelEx = boundModel;
+                modelType = boundModel.Type;
+            }
             string sanitized = SanitizeName.ForKey(template.Key);
             CompiledArtifact single;
             try
@@ -903,7 +973,8 @@ namespace Heddle.Tool.Compile
                 single = context.FormRecord.ToArtifact(engineVersion, options.BuildVersion, template.Key,
                     template.ContentHash, template.RegisteredName,
                     options.GeneratedNamespace + "." + sanitized, modelEx,
-                    false, false, profile.ToString(), options.ExpressionMode.ToString(),
+                    modelTypeIsAmbient: !context.HasModelDirective, isDynamic: modelEx.IsDynamic,
+                    profile.ToString(), options.ExpressionMode.ToString(),
                     options.TrimDirectiveLines);
             }
             catch (Exception ex)
@@ -923,12 +994,14 @@ namespace Heddle.Tool.Compile
             // in its parameter and its typeof alike: the row still binds and renders.
             string modelSpelling = "object";
             bool modelIsPublic = true;
+            bool useRegisteredModel = false;
             if (modelType != null &&
                 !Sites.TypeNamePrinter.TrySpellModel(modelType, request.AssemblyName, out modelSpelling,
                     out modelIsPublic, out _))
             {
                 modelSpelling = "object";
                 modelIsPublic = true;
+                useRegisteredModel = !context.HasModelDirective;
             }
 
             var emitted = new SourceEmitter.EmittedTemplate
@@ -936,6 +1009,7 @@ namespace Heddle.Tool.Compile
                 Key = template.Key,
                 Sanitized = sanitized,
                 ModelTypeName = modelSpelling,
+                UseRegisteredModel = useRegisteredModel,
                 IsPublic = modelIsPublic,
                 ContentHash = template.ContentHash ?? string.Empty,
                 EmitWrapper = true
@@ -1133,19 +1207,43 @@ namespace Heddle.Tool.Compile
         }
 
         private static void WriteOutputs(CompileRequest request, CompileOutcome outcome,
-            string generatedNamespace)
+            string generatedNamespace, IReadOnlyList<DiskImportRead> imports, string digest, bool certified)
         {
-            string artifactDirectory = Path.GetDirectoryName(request.ArtifactOut);
-            if (!string.IsNullOrEmpty(artifactDirectory))
-                Directory.CreateDirectory(artifactDirectory);
-            // The digest is computed by the writer before the source prints: the generated table's
-            // ArtifactDigest names the exact bytes beside it, and the loader fails fast on any skew.
-            byte[] image = CompiledFormWriter.Write(outcome.Artifact);
-            using (var destination = File.Create(request.ArtifactOut))
-                destination.Write(image, 0, image.Length);
-            SourceEmitter.Write(request.SourceOut, generatedNamespace, outcome.Emitted,
-                outcome.Artifact.Header != null ? outcome.Artifact.Header.EngineVersion : string.Empty,
-                outcome.Artifact.DigestHex ?? string.Empty);
+            // Invalidate before any write. Even if publication stops between renames and the
+            // inputs are reverted, neither MSBuild nor the host can trust the incomplete set.
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(request.Stamp)));
+            File.Delete(request.Stamp);
+            var pending = new List<(string Temp, string Destination)>();
+            string Stage(string destination)
+            {
+                string directory = Path.GetDirectoryName(Path.GetFullPath(destination));
+                Directory.CreateDirectory(directory);
+                string temp = Path.Combine(directory, Path.GetRandomFileName() + ".tmp");
+                pending.Add((temp, destination));
+                return temp;
+            }
+
+            try
+            {
+                // The writer computes the digest that the generated table names.
+                File.WriteAllBytes(Stage(request.ArtifactOut), CompiledFormWriter.Write(outcome.Artifact));
+                SourceEmitter.Write(Stage(request.SourceOut), generatedNamespace, outcome.Emitted,
+                    outcome.Artifact.Header != null ? outcome.Artifact.Header.EngineVersion : string.Empty,
+                    outcome.Artifact.DigestHex ?? string.Empty);
+                if (!string.IsNullOrEmpty(request.DiskImports))
+                    DiskImports.Write(Stage(request.DiskImports), imports);
+                if (certified)
+                    Stamp.Write(Stage(request.Stamp), digest, true);
+
+                // Each rename stays on its own volume. Only the last one publishes the stamp.
+                foreach (var file in pending)
+                    File.Move(file.Temp, file.Destination, overwrite: true);
+            }
+            finally
+            {
+                foreach (var file in pending)
+                    File.Delete(file.Temp);
+            }
         }
     }
 }

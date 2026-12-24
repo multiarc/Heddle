@@ -23,6 +23,7 @@ namespace Heddle.Extensions
                     ExType modelType = new ExType(initContext.ParameterTemplate, initContext.CompileScope.Namespaces);
                     initContext.CompileScope.ScopeType = modelType;
                     initContext.CompileScope.RootScopeType = modelType;
+                    initContext.CompileScope.CompileContext.HasModelDirective = true;
                 }
                 catch (InvalidOperationException e)
                 {

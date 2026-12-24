@@ -126,6 +126,8 @@ jobs:
       run: dotnet restore
     - name: Pack release packages
       run: dotnet pack -c Release -p:Version=${{ needs.release-tag.outputs.version }} -o ${{ runner.temp }}/pkg
+    - name: Verify the language server from the release packages
+      run: bash .github/scripts/verify-staged-lsp.sh "$RUNNER_TEMP/pkg" "${{ needs.release-tag.outputs.version }}"
     - uses: actions/upload-artifact@v7
       with:
         name: nupkg-release

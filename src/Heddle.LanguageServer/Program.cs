@@ -27,13 +27,15 @@ namespace Heddle.LanguageServer
 
             var handler = new HeaderDelimitedMessageHandler(
                 Console.OpenStandardOutput(), Console.OpenStandardInput(), formatter);
-            var rpc = new JsonRpc(handler);
+            using var rpc = new JsonRpc(handler);
             server.Attach(rpc);
             rpc.AddLocalRpcTarget(server, new JsonRpcTargetOptions { AllowNonPublicInvocation = false });
             rpc.StartListening();
 
-            var exitCode = await server.ExitCode.ConfigureAwait(false);
-            return exitCode;
+            // A disconnected client cannot send exit. Keep the same status convention on EOF.
+            await Task.WhenAny(server.ExitCode, rpc.Completion).ConfigureAwait(false);
+            server.Exit();
+            return await server.ExitCode.ConfigureAwait(false);
         }
 
         internal static void ConfigureFormatter(SystemTextJsonFormatter formatter)

@@ -227,6 +227,97 @@ namespace Heddle.Tests
             Assert.Equal("[h:[f-filled]]", t.Generate(Model()).Trim());
         }
 
+        private const string Panel = "@%<panel>{{@%<:head>{{H}}<:foot>{{F}}%@@head()}} :: object%@";
+        private const string FillHead = "@panel(){{@%<head:head>{{[h:@foot()]}}%@}}";
+
+        [Theory]
+        [InlineData(Panel, FillHead, "[h:F]")]
+        [InlineData(Panel, "@panel(){{@%<head:head>{{@if(true){{@foot()}}}}%@}}", "F")]
+        [InlineData("@%<panel>{{@%<:head>{{H}}<:foot>{{@head()}}%@@head()}} :: object%@", FillHead, "[h:H]")]
+        [InlineData(Panel, "@panel(){{@%<head:head>{{@foot()}}<foot:foot>{{@head()}}%@}}", "H")]
+        [InlineData(Panel + "@%<foot>{{local}}%@", FillHead, "[h:local]")]
+        public void SiblingCallsInFillsRespectDefaultsAndExistingBindings(string component, string call, string expected)
+        {
+            using var t = Compile(component + call, typeof(RegionFeedModel));
+            Assert.True(t.CompileResult.Success, t.CompileResult.ToString());
+            Assert.Equal(expected, t.Generate(Model()).Trim());
+        }
+
+        [Fact]
+        public void ARegionNamedIfDoesNotOpenABranchSet()
+        {
+            const string fill = "@panel(){{@%<head:head>{{@if()@else(){{B}}}}%@}}";
+            using var t = Compile(Panel.Replace("<:foot>", "<:if>") + fill, typeof(RegionFeedModel));
+            Assert.False(t.CompileResult.Success);
+            Assert.Contains(t.CompileResult.Errors, e => e.DiagnosticId == HeddleDiagnosticIds.ElseWithoutIf);
+        }
+
+        [Theory]
+        [InlineData("else", "@else()", "", "F")]
+        [InlineData("else", "@if(true){{A}}KEEP@else()", "", "AKEEPF")]
+        [InlineData("elif", "@if(true){{A}}KEEP@elif()", "", "AKEEPF")]
+        [InlineData("else", "@if(true){{@else()}}", "", "F")]
+        [InlineData("else", "@else()", "<else:else>{{[override:@else()]}}", "[override:F]")]
+        public void SiblingRegionsDoNotParticipateInBranchSets(string name, string body, string siblingFill,
+            string expected)
+        {
+            string component = Panel.Replace("<:foot>", "<:" + name + ">");
+            string fill = "@panel(){{@%<head:head>{{" + body + "}}" + siblingFill + "%@}}";
+            using var t = Compile(component + fill, typeof(RegionFeedModel));
+            Assert.True(t.CompileResult.Success, t.CompileResult.ToString());
+            Assert.DoesNotContain(t.Context.CompileWarnings, w => w.DiagnosticId?.StartsWith("HED3") == true);
+            Assert.Equal(expected, t.Generate(Model()));
+        }
+
+        [Fact]
+        public void APrivateSiblingNamedElseLeavesTheBranchExtensionVisible()
+        {
+            const string fill = "@panel(){{@%<head:head>{{@if(false){{A}}STRIP@else(){{B}}}}%@}}";
+            using var t = Compile(Panel.Replace("<:foot>", "<else>") + fill, typeof(RegionFeedModel));
+            Assert.True(t.CompileResult.Success, t.CompileResult.ToString());
+            Assert.Single(t.Context.CompileWarnings, w => w.DiagnosticId == HeddleDiagnosticIds.BranchTextStripped);
+            Assert.Equal("B", t.Generate(Model()));
+        }
+
+        [Fact]
+        public void FillsCannotReachPrivateSiblings()
+        {
+            using var t = Compile(Panel.Replace("<:foot>", "<foot>") + FillHead, typeof(RegionFeedModel));
+            Assert.False(t.CompileResult.Success);
+            Assert.Contains(t.CompileResult.Errors, e => e.Error.Contains("foot"));
+        }
+
+        [Fact]
+        public void UnfilledSiblingComesFromTheCurrentComponentCall()
+        {
+            const string first = "@panel(){{@%<head:head>{{@foot()}}<foot:foot>{{filled}}%@}}";
+            using var t = Compile(Panel + first + "|" + FillHead + "|@panel()", typeof(RegionFeedModel));
+            Assert.True(t.CompileResult.Success, t.CompileResult.ToString());
+            Assert.Equal("filled|[h:F]|H", t.Generate(Model()).Trim());
+        }
+
+        [Fact]
+        public void OverrideMakesANewlyPublicRegionFillableAfterTheEarlierCall()
+        {
+            const string original = "@%<panel>{{@%<head>{{A}}%@@head()}} :: object%@";
+            const string replacement = "@%<panel:panel>{{@%<:head>{{B}}%@@head()}}%@";
+            const string fill = "@panel(){{@%<head:head>{{[X:@head()]}}%@}}";
+            using var t = Compile(original + "@panel()|" + replacement + fill, typeof(RegionFeedModel));
+            Assert.True(t.CompileResult.Success, t.CompileResult.ToString());
+            Assert.Equal("A|[X:B]", t.Generate(Model()).Trim());
+        }
+
+        [Fact]
+        public void OverrideMakesAPublicRegionPrivateOnlyForLaterCalls()
+        {
+            const string replacement = "@%<panel:panel>{{@%<head>{{B}}%@@head()}}%@";
+            const string fill = "@panel(){{@%<head:head>{{X}}%@}}";
+            const string text = Panel + fill + replacement + fill;
+            using var t = Compile(text, typeof(RegionFeedModel));
+            var error = Assert.Single(t.CompileResult.Errors, e => e.DiagnosticId == HeddleDiagnosticIds.RegionNotPublic);
+            Assert.Equal(text.LastIndexOf("<head:head>", StringComparison.Ordinal), error.Position.StartIndex);
+        }
+
         [Fact] // Typed props and named regions compose independently
         public void PropsAndRegionsCompose()
         {

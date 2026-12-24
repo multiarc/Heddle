@@ -1,5 +1,5 @@
 // Build-time bundle of the extension entry point into a single dist/extension.js, which is what the
-// extension host loads at activation. Unbundled, the nine packages behind vscode-languageclient ship as
+// extension host loads at activation. Unbundled, the packages behind vscode-languageclient ship as
 // loose files in every per-target VSIX. esbuild reads src/extension.ts directly, so CI's stamped
 // PINNED_VERSION is consumed straight from source. tsconfig.json is non-emitting: dist/ is this script's.
 const esbuild = require('esbuild');
@@ -47,6 +47,9 @@ const options = {
   absWorkingDir: root,
   bundle: true,
   external: ['vscode'],
+  // The default minimatch entry embeds its dependencies. Use the unbundled entry so esbuild
+  // can identify each dependency and include its license in ThirdPartyNotices.txt.
+  alias: { minimatch: 'minimatch/raw' },
   platform: 'node',
   format: 'cjs',
   target: 'node20',

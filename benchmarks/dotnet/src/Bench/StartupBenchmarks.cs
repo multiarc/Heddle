@@ -102,9 +102,8 @@ namespace Heddle.Benchmarks.Dotnet.Bench
             }
         }
 
-        /// <summary>The gate verb's materialisation trailer (P3-R8): artifact size in bytes and
-        /// materialization time per workload. Each workload binds fresh — never through a shared
-        /// cache — so the time is register+bind+first render, not a cache hit.</summary>
+        /// <summary>The parity pass has already materialized the entries. Report warm binding
+        /// and rendering here. The separate bench-startup job measures first use.</summary>
         public static void WriteGateTrailer(IReadOnlyList<string> coveredWorkloads)
         {
             long artifactBytes = -1;
@@ -128,7 +127,7 @@ namespace Heddle.Benchmarks.Dotnet.Bench
                             entry = candidate;
                     if (entry == null)
                     {
-                        Console.WriteLine($"MATERIALISATION: {workload}: no entry");
+                        Console.WriteLine($"WARM-BIND-RENDER: {workload}: no entry");
                         continue;
                     }
                     PrecompiledTemplates.DefaultOptions = new TemplateOptions("benchmarks-trailer")
@@ -138,11 +137,11 @@ namespace Heddle.Benchmarks.Dotnet.Bench
                     };
                     var model = HeddleEngine.ModelFor(workload);
                     var watch = Stopwatch.StartNew();
-                    var bound = PrecompiledTemplates.BindTyped(assembly, workload + ".heddle", entry.ModelType);
+                    using var bound = PrecompiledTemplates.BindTyped(assembly, workload + ".heddle", entry.ModelType);
                     var output = bound.Generate(model);
                     watch.Stop();
-                    Console.WriteLine($"MATERIALISATION: {workload}: " +
-                        $"{watch.Elapsed.TotalMilliseconds:F1} ms, {output.Length} chars (register+bind+first render)");
+                    Console.WriteLine($"WARM-BIND-RENDER: {workload}: " +
+                        $"{watch.Elapsed.TotalMilliseconds:F1} ms, {output.Length} chars (warm bind + render)");
                 }
             }
             finally

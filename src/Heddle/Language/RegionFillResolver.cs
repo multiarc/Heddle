@@ -35,6 +35,18 @@ namespace Heddle.Language
     /// </summary>
     internal static class RegionFillResolver
     {
+        /// <summary>A fill can fall back to an unfilled sibling only when the component
+        /// declares it publicly. Fetch the default from the current call's isolated body.</summary>
+        internal static DefinitionItem PublicSibling(DefinitionItem component, string name)
+        {
+            if (component.Context.GetDefenition(name) is not { IsPublicRegion: true } region)
+                return null;
+            foreach (var declaration in component.Regions)
+                if (declaration.Name == name && declaration.IsPublic)
+                    return region;
+            return null;
+        }
+
         internal static void Resolve(IReadOnlyList<RegionFillCandidate> candidates, ParseContext origin,
             TryLookupRegion lookup, DefinitionItem calleeDefinition,
             Action<RegionFillCandidate, RegionFillVerdict, DefinitionItem> onVerdict)

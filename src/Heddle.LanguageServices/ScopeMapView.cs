@@ -48,6 +48,14 @@ namespace Heddle.LanguageServices
                 }
             }
 
+            // A syntactic body with no compiled call site is a scope boundary
+            // even when a wider body has a model. Its opening delimiter precedes
+            // the start of any entry that actually belongs to that body.
+            if (_bodies != null)
+                foreach (var body in _bodies)
+                    if (body.Key >= bestOffset && offset > body.Key && offset <= body.Value)
+                        return System.Array.Empty<ExType>();
+
             // The document's own span is recorded when its compile starts — before any @model directive has
             // typed it — so the type on that entry is not the document's model; RootType is. And only the
             // document level is the document's scope: a body the compiler recorded nothing for (an abstract
@@ -56,7 +64,7 @@ namespace Heddle.LanguageServices
                 (_entries.Count != 0 && bestOffset == _entries[0].Offset && bestLength == _entries[0].Length);
             if (documentSpan)
             {
-                return RootType != null && IsDocumentLevel(offset)
+                return RootType != null && _bodies != null
                     ? new[] { RootType }
                     : System.Array.Empty<ExType>();
             }
@@ -69,21 +77,6 @@ namespace Heddle.LanguageServices
             }
 
             return result;
-        }
-
-        /// <summary>Whether no <c>{{ … }}</c> body encloses <paramref name="offset"/>. The bodies are the
-        /// parser's — a brace pair in a string, a comment, a raw block or plain text opens none.</summary>
-        private bool IsDocumentLevel(int offset)
-        {
-            if (_bodies == null)
-                return false;
-            foreach (var body in _bodies)
-            {
-                if (offset > body.Key && offset <= body.Value)
-                    return false;
-            }
-
-            return true;
         }
     }
 }

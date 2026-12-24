@@ -24,6 +24,7 @@ namespace Heddle.Core
         /// Internal — not part of the public extension surface.
         /// </summary>
         internal OutputItem SourceItem;
+        internal bool IsArgument;
 
         /// <summary>
         /// <para>Whether the call site passed this extension a value — <c>@name(expr)</c> in any of its five

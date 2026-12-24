@@ -35,6 +35,7 @@ namespace Heddle.Runtime
             cursor.EnterRoot(row.RootDocumentRef);
             var previousSlot = scope.FormCursor;
             scope.FormCursor = cursor;
+            RuntimeDocument published = null;
             using (cursor.ArmAmbient())
             {
                 try
@@ -46,12 +47,23 @@ namespace Heddle.Runtime
                     var parseContext = DocumentParser.Parse(raw, scope.CompileContext,
                         out var optimizedDocument);
                     var document = HeddleCompiler.Compile(optimizedDocument, scope, parseContext, null);
-                    scope.Compile();
-                    return document;
+                    try
+                    {
+                        scope.Compile();
+                        if (scope.CompileErrors.Count == 0)
+                            published = document;
+                        return document;
+                    }
+                    catch
+                    {
+                        document?.Dispose();
+                        throw;
+                    }
                 }
                 finally
                 {
                     scope.FormCursor = previousSlot;
+                    cursor.ReleaseDirectives(published);
                 }
             }
         }

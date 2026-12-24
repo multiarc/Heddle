@@ -27,6 +27,8 @@
 
   <ItemGroup>
     <PackageReference Include="StreamJsonRpc" Version="2.25.29" />
+    <!-- Pin the patched version until StreamJsonRpc raises its dependency floor. -->
+    <PackageReference Include="MessagePack" Version="2.5.303" />
   </ItemGroup>
 
   <ItemGroup>

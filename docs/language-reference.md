@@ -1155,7 +1155,7 @@ a measurement of available memory, so a template behaves the same on every host.
 - **`@<<` import nesting — 64 levels.** Imports are counted separately because each one parses another
   document in place. This bounds the depth of a chain, not how many imports a document may have: a file
   with hundreds of sibling imports is unaffected.
-- **`@<<` imports expanded — 1024 in total, per document compiled.** Depth is not the only way an import
+- **`@<<` imports expanded — 16,384 in total, per document compiled.** Depth is not the only way an import
   graph grows. Each repeat of an import is parsed again — that is what lets it contribute its output at
   each position — so a file imported from two places in a document that is itself imported from two
   places multiplies out: sixteen such levels are acyclic, well inside the depth limit, and expand to a

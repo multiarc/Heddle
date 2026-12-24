@@ -129,6 +129,25 @@ namespace Heddle.Tests
         }
 
         [Fact]
+        public void LiteralBodyUsesTheBareOutputEncoderAndKeepsExplicitRawInert()
+        {
+            var model = new VModel { V = "<x>" };
+            const string text = "@(V){{placeholder}}|@raw(V){{placeholder}}|@upper(V){{placeholder}}";
+            Assert.Equal("&lt;x&gt;|<x>|&lt;X&gt;", Render(text, model, typeof(VModel), OutputProfile.Html));
+            Assert.Equal("<x>|<x>|<X>", Render(text, model, typeof(VModel), OutputProfile.Text));
+            const string caller = "@% <box>{{@out()}} :: object %@\n@box(this){{@(V){{placeholder}}}}";
+            Assert.Equal("&lt;x&gt;", Render(caller, model, typeof(VModel), OutputProfile.Html).Trim());
+        }
+
+        [Fact]
+        public void InertBodyKeepsTheBareOutputContextWarning()
+        {
+            using var template = Compile("<script>@(V){{placeholder}}</script>", typeof(VModel), OutputProfile.Html);
+            Assert.Contains(template.Context.CompileWarnings,
+                warning => warning.DiagnosticId == HeddleDiagnosticIds.MissingContextEncoder);
+        }
+
+        [Fact]
         public void M12_OutSpliceStaysSingleEncoded()
         {
             var m = new VModel { V = "<b>x</b>" };

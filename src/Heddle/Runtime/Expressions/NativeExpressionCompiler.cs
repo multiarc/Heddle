@@ -210,6 +210,15 @@ namespace Heddle.Runtime.Expressions
             return placeholder;
         }
 
+        // Bind one editor expression without compiling a document, invoking
+        // registered functions or instantiating extensions.
+        internal static ExType InferType(ExprNode node, CompileScope scope, ParseContext context)
+        {
+            var binder = new NativeExpressionCompiler(scope, context, null);
+            var expression = binder.Visit(node);
+            return binder._failed || expression == null ? null : new ExType(expression.Type);
+        }
+
         private Expression Visit(ExprNode node)
         {
             if (_deferredCall != null)

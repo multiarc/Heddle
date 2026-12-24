@@ -12,6 +12,16 @@ namespace Heddle.Core
         private readonly ThreadLocal<int> _recursionCount = new ThreadLocal<int>();
         private int _maxRecursionCount;
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _recursionCount.Dispose();
+                DefinitionParameterTemplate?.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
         // Precompiled props carriage; required because BindDefinition bypasses InitStart.
 
         /// <summary>The per-call-site props binder, or <c>null</c> for a prop-less definition (the fast
